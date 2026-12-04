@@ -1,0 +1,14 @@
+*.exe
+*.exe.old*
+*.exe.new
+*.syso
+release/
+# certificates and private keys never go into the repository
+*.key
+*.crt
+*.cer
+*.pem
+*.pfx
+*.p12
+Previous certificate/
+Test certificate/

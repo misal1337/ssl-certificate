@@ -1,0 +1,1065 @@
+package winmenu
+
+import (
+	"math"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// The SSL Certificate window: the app's only window, drawn like the IP settings window (the menu's
+// acrylic, DirectWrite text over a premultiplied DIB, WinUI's controls with their fades). It has two
+// views: the main one (domain, certificate status, the two big buttons, what is happening) and a
+// question that takes its place while the app needs an answer. It runs on the menu thread; the app
+// talks to it from its own goroutines through the functions below.
+
+// CertApp is what the window opens with.
+type CertApp struct {
+	Title, Subtitle string
+	Domain          string
+	Get, Install    func()       // the two big buttons; each runs on its own goroutine
+	Token           func()       // the footer's Cloudflare token button, on its own goroutine
+	Account         func()       // the footer's account button (see SetAccountButton), on its own goroutine
+	DomainInfo      func()       // the (i) beside the domain: what Cloudflare needs
+	AuthorityInfo   func()       // the (i) beside the authority: what it needs
+	Authority       string       // shown in the Authority drop-down; clicking it opens the menu's items
+	Folder          string       // the certificates' folder's name, in the card's heading
+	OpenFolder      func()       // the card's folder button
+	Update          func()       // the update button in the title row, on its own goroutine
+	DomainChanged   func(string) // the domain box changed; on its own goroutine
+	Closed          func()       // the window has gone
+}
+
+// Status tones for the certificate line.
+const (
+	ToneMuted = iota
+	ToneGood
+	ToneWarn
+	ToneBad
+)
+
+// Question is what Ask shows in place of the main view.
+type Question struct {
+	Title, Text string
+	Buttons     []string // the first is the accent one; Esc picks the last
+	Input       string   // a text box's label, or "" for none
+	Hint        string   // the empty box's grey hint
+	Secret      bool     // the box shows dots
+	Value       string   // what the box starts with
+}
+
+type answer struct {
+	button int
+	text   string
+}
+
+var (
+	certMu      sync.Mutex
+	certPending *CertApp
+	certState   struct {
+		authority  string
+		accountBtn string
+		caLocked   bool
+		status     string
+		tone       int
+		log        []string
+		busy       bool
+		updNew     bool
+		dirty      bool
+		domain     string
+		q          *Question
+		qReply     chan answer
+		qNew       bool
+		running    bool
+	}
+)
+
+const (
+	wmAppCert       = 0x8005
+	wmAppCertUpdate = 0x8006
+)
+
+// ShowCertApp opens the window. Any goroutine can call it.
+func ShowCertApp(a CertApp) {
+	certMu.Lock()
+	certPending = &a
+	certState.domain = a.Domain
+	if certState.authority == "" {
+		certState.authority = a.Authority
+	}
+	certState.running = true
+	certMu.Unlock()
+	pPostMessage.Call(ctlHwnd.Load(), wmAppCert, 0, 0)
+}
+
+func certChanged() {
+	certMu.Lock()
+	queued := certState.dirty
+	certState.dirty = true
+	certMu.Unlock()
+	if !queued {
+		pPostMessage.Call(ctlHwnd.Load(), wmAppCertUpdate, 0, 0)
+	}
+}
+
+// WindowHandle is the window's HWND, to own the app's dialogs (0 before it opens).
+func WindowHandle() uintptr {
+	certMu.Lock()
+	defer certMu.Unlock()
+	return certHwnd
+}
+
+var certHwnd uintptr // guarded by certMu
+
+// SetAuthority shows the authority picked; locked greys the drop-down (test mode has only one).
+func SetAuthority(name string, locked bool) {
+	certMu.Lock()
+	certState.authority, certState.caLocked = name, locked
+	certMu.Unlock()
+	certChanged()
+}
+
+// SetAccountButton names the footer's middle button; "" hides it.
+func SetAccountButton(text string) {
+	certMu.Lock()
+	certState.accountBtn = text
+	certMu.Unlock()
+	certChanged()
+}
+
+// SetCertStatus sets the line under "Certificate in this folder".
+func SetCertStatus(line string, tone int) {
+	certMu.Lock()
+	certState.status, certState.tone = line, tone
+	certMu.Unlock()
+	certChanged()
+}
+
+// Log adds a line to what the window shows is happening; ClearLog empties it.
+func Log(line string) {
+	certMu.Lock()
+	certState.log = append(certState.log, line)
+	if len(certState.log) > 50 {
+		certState.log = certState.log[len(certState.log)-50:]
+	}
+	certMu.Unlock()
+	certChanged()
+}
+
+func ClearLog() {
+	certMu.Lock()
+	certState.log = nil
+	certMu.Unlock()
+	certChanged()
+}
+
+// SetBusy greys the buttons and the domain box while a job runs.
+func SetBusy(b bool) {
+	certMu.Lock()
+	certState.busy = b
+	certMu.Unlock()
+	certChanged()
+}
+
+// SetUpdateAvailable puts the accent dot on the update button: a newer version is out.
+func SetUpdateAvailable(b bool) {
+	certMu.Lock()
+	certState.updNew = b
+	certMu.Unlock()
+	certChanged()
+}
+
+// Domain is what the domain box holds now.
+func Domain() string {
+	certMu.Lock()
+	defer certMu.Unlock()
+	return BaseDomain(certState.domain)
+}
+
+// BaseDomain is a domain without a leading wildcard: "*.example.com" and "example.com" give
+// "example.com". The certificate for it covers both names.
+func BaseDomain(d string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(d), "*"), ".")
+}
+
+// Ask shows a question in the window and waits for the answer: the button's index (-1 when the
+// window closed) and what was typed in the box. Call it from the app's goroutines, never the menu's.
+func Ask(q Question) (int, string) {
+	reply := make(chan answer, 1)
+	certMu.Lock()
+	if !certState.running {
+		certMu.Unlock()
+		return -1, ""
+	}
+	certState.q, certState.qReply, certState.qNew = &q, reply, true
+	certMu.Unlock()
+	certChanged()
+	a := <-reply
+	return a.button, a.text
+}
+
+// Sizes in dips.
+const (
+	cwW        = 480.0
+	cwBigH     = 64.0
+	cwCardH    = 56.0
+	cwLogLines = 5
+	cwLineH    = 20.0
+	cwLabelW   = 72.0
+	cwFooterBW = 136.0
+	cwCloseW   = 112.0
+	cwTextMax  = 256
+)
+
+type certWin struct {
+	hwnd      uintptr
+	dpi       int
+	dark      bool
+	accent    color
+	app       CertApp
+	w, h      int
+	frame     *dib
+	ctl       map[string]rect
+	hot       string
+	pressed   string
+	tracking  bool
+	caretOn   bool
+	focus     string // "domain", "input" or ""
+	domainBuf []rune
+	inputBuf  []rune
+	footerTop int
+	titleY    int
+	coverY    int
+	cardY     int
+	logY      int
+	qTextY    int
+	qInputY   int
+
+	// From certState, copied on the menu thread.
+	authority  string
+	accountBtn string
+	caLocked   bool
+	status     string
+	tone       int
+	log        []string
+	busy       bool
+	updNew     bool
+	q          *Question
+	qReply     chan answer
+
+	hover, press map[string]float64
+	focused      map[string]float64
+	animAt       time.Time
+	openAt       time.Time
+}
+
+var (
+	cw           *certWin
+	cwClass      *uint16
+	cwProcPtr    uintptr
+	pExtractIcon = windows.NewLazySystemDLL("shell32.dll").NewProc("ExtractIconExW")
+	pSendMessage = user32.NewProc("SendMessageW")
+)
+
+func (g *certWin) p(d float64) int { return px(d, g.dpi) }
+
+// openCert is wmAppCert on the menu thread.
+func openCert() {
+	certMu.Lock()
+	a := certPending
+	certPending = nil
+	certMu.Unlock()
+	if a == nil || cw != nil {
+		return
+	}
+	if cwClass == nil {
+		cwClass, _ = windows.UTF16PtrFromString("SSLCertificateWindow")
+		cwProcPtr = windows.NewCallback(certProc)
+		arrow, _, _ := pLoadCursor.Call(0, 32512)
+		wc := wndClassEx{proc: cwProcPtr, inst: hInst, cursor: arrow, className: uintptr(unsafe.Pointer(cwClass))}
+		wc.size = uint32(unsafe.Sizeof(wc))
+		pRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
+	}
+	g := &certWin{app: *a, dpi: baseDPI, dark: isDark(), domainBuf: []rune(a.Domain),
+		hover: map[string]float64{}, press: map[string]float64{}, focused: map[string]float64{}}
+	g.accent = accentColor(g.dark, paletteFor(g.dark).accent)
+
+	var pt point
+	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	mon, _, _ := pMonitorFromPoint.Call(uintptr(uint32(pt.x))|uintptr(uint32(pt.y))<<32, 2)
+	mi := monitorInfo{}
+	mi.size = uint32(unsafe.Sizeof(mi))
+	pGetMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&mi)))
+	var dx, dy uint32
+	if r, _, _ := pGetDpiForMonitor.Call(mon, 0, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy))); r == 0 && dx > 0 {
+		g.dpi = int(dx)
+	}
+	g.layout()
+	x := int(mi.work.left) + (int(mi.work.right-mi.work.left)-g.w)/2
+	y := int(mi.work.top) + (int(mi.work.bottom-mi.work.top)-g.h)/2
+	title, _ := windows.UTF16PtrFromString(a.Title)
+	g.hwnd, _, _ = pCreateWindowEx.Call(wsExAppWindow|wsExLayered, uintptr(unsafe.Pointer(cwClass)), uintptr(unsafe.Pointer(title)),
+		wsPopup|wsThickFrame|wsSysMenu|wsMinimizeBox, uintptr(int32(x)), uintptr(int32(y)), uintptr(g.w), uintptr(g.h), 0, 0, hInst, 0)
+	if g.hwnd == 0 {
+		return
+	}
+	cw = g
+	certMu.Lock()
+	certHwnd = g.hwnd
+	certMu.Unlock()
+	if exe, err := os.Executable(); err == nil { // the exe's own icon on the taskbar and Alt+Tab
+		p, _ := windows.UTF16PtrFromString(exe)
+		var large, small uintptr
+		pExtractIcon.Call(uintptr(unsafe.Pointer(p)), 0, uintptr(unsafe.Pointer(&large)), uintptr(unsafe.Pointer(&small)), 1)
+		const wmSetIcon = 0x0080
+		if large != 0 {
+			pSendMessage.Call(g.hwnd, wmSetIcon, 1, large)
+		}
+		if small != 0 {
+			pSendMessage.Call(g.hwnd, wmSetIcon, 0, small)
+		}
+	}
+	setAlpha(g.hwnd, 0)
+	applyBackdrop(g.hwnd, g.dark, false)
+	g.frame = newDIB(g.w, g.h)
+	pSetWindowPos.Call(g.hwnd, 0, uintptr(int32(x)), uintptr(int32(y)), uintptr(g.w), uintptr(g.h), swpFrameChanged|swpNoZOrder)
+	g.pull()
+	pShowWindow.Call(g.hwnd, swShow)
+	pSetForegroundWindow.Call(g.hwnd)
+	pUpdateWindow.Call(g.hwnd)
+	startFadeIn(g.hwnd, &g.openAt)
+}
+
+// pull copies the app's state into the window: wmAppCertUpdate.
+func (g *certWin) pull() {
+	certMu.Lock()
+	certState.dirty = false
+	g.status, g.tone, g.busy, g.updNew = certState.status, certState.tone, certState.busy, certState.updNew
+	g.authority, g.caLocked = certState.authority, certState.caLocked
+	relayout := g.accountBtn != certState.accountBtn
+	g.accountBtn = certState.accountBtn
+	g.log = append(g.log[:0], certState.log...)
+	newQ := certState.qNew
+	certState.qNew = false
+	q, reply := certState.q, certState.qReply
+	certMu.Unlock()
+	if newQ {
+		g.q, g.qReply = q, reply
+		g.inputBuf = []rune(q.Value)
+		g.layout()
+		if q.Input != "" {
+			g.setFocus("input")
+		} else {
+			g.setFocus("")
+		}
+	} else if relayout {
+		g.layout()
+	}
+	g.animate()
+}
+
+func (g *certWin) layout() {
+	p := g.p
+	g.w = p(cwW)
+	left, right := p(dlgPad), g.w-p(dlgPad)
+	g.ctl = map[string]rect{}
+	y := p(20)
+	g.titleY = y
+	infoL := right - p(dlgCtl) // the (i) buttons: square, at the end of their rows
+	g.ctl["update"] = rect{infoL, y, right, y + p(dlgCtl)}
+	y += p(dlgTitleH) + p(dlgSubtitleH) + p(dlgSectionGap)
+	g.ctl["domain"] = rect{left + p(cwLabelW), y, infoL - p(dlgButtonGap), y + p(dlgCtl)}
+	g.ctl["dinfo"] = rect{infoL, y, right, y + p(dlgCtl)}
+	y += p(dlgCtl) + p(4)
+	g.coverY = y
+	y += p(cwLineH) + p(8)
+	g.ctl["ca"] = rect{left + p(cwLabelW), y, infoL - p(dlgButtonGap), y + p(dlgCtl)}
+	g.ctl["cainfo"] = rect{infoL, y, right, y + p(dlgCtl)}
+	y += p(dlgCtl) + p(dlgSectionGap)
+	g.cardY = y
+	g.ctl["folder"] = rect{right - p(12) - p(dlgCtl), y + (p(cwCardH)-p(dlgCtl))/2, right - p(12), y + (p(cwCardH)+p(dlgCtl))/2}
+	y += p(cwCardH) + p(dlgSectionGap)
+	g.ctl["get"] = rect{left, y, right, y + p(cwBigH)}
+	y += p(cwBigH) + p(8)
+	g.ctl["install"] = rect{left, y, right, y + p(cwBigH)}
+	y += p(cwBigH) + p(dlgSectionGap)
+	g.logY = y
+	y += p(cwLineH*cwLogLines) + p(8)
+	g.footerTop = y
+	by := y + p(dlgPad)
+	g.ctl["token"] = rect{left, by, left + p(cwFooterBW), by + p(dlgCtl)}
+	if g.accountBtn != "" {
+		x := left + p(cwFooterBW) + p(dlgButtonGap)
+		g.ctl["account"] = rect{x, by, x + p(cwFooterBW), by + p(dlgCtl)}
+	}
+	g.ctl["close"] = rect{right - p(cwCloseW), by, right, by + p(dlgCtl)}
+	g.h = y + p(dlgFooterH)
+
+	// The question view uses the same window. Its buttons sit in the footer, right-aligned; its box
+	// above the footer.
+	g.qTextY = g.titleY + p(dlgTitleH) + p(12)
+	g.qInputY = g.footerTop - p(dlgSectionGap) - p(dlgCtl)
+	if g.q != nil {
+		tw := textWidthAt(g.dpi)
+		x := right
+		for i := len(g.q.Buttons) - 1; i >= 0; i-- {
+			w := max(p(96), tw(g.q.Buttons[i])+p(32))
+			g.ctl[qid(i)] = rect{x - w, by, x, by + p(dlgCtl)}
+			x -= w + p(dlgButtonGap)
+		}
+		if g.q.Input != "" {
+			g.ctl["input"] = rect{left, g.qInputY, right, g.qInputY + p(dlgCtl)}
+		}
+	}
+}
+
+func qid(i int) string { return "q" + string(rune('0'+i)) }
+
+// visible says which controls the current view has.
+func (g *certWin) visible(id string) bool {
+	q := strings.HasPrefix(id, "q") || id == "input"
+	return (g.q != nil) == q
+}
+
+func (g *certWin) live(id string) bool {
+	switch {
+	case id == "" || !g.visible(id):
+		return false
+	case g.q != nil:
+		return true
+	case id == "ca":
+		return !g.busy && !g.caLocked
+	}
+	return !g.busy
+}
+
+func (g *certWin) invalidate() {
+	if g.hwnd != 0 {
+		pInvalidateRect.Call(g.hwnd, 0, 0)
+	}
+}
+
+func (g *certWin) animate() {
+	if g.hwnd != 0 && g.animAt.IsZero() {
+		g.animAt = time.Now()
+		pSetTimer.Call(g.hwnd, timerDlgAnim, fadeTickMs, 0)
+	}
+	g.invalidate()
+}
+
+func (g *certWin) animTick() {
+	now := time.Now()
+	dt := float64(now.Sub(g.animAt).Microseconds()) / 1000
+	g.animAt = now
+	moving := false
+	step := func(cur, target float64) float64 {
+		var v float64
+		if s := dt / hoverFadeMs; cur < target {
+			v = math.Min(cur+s, target)
+		} else {
+			v = math.Max(cur-s, target)
+		}
+		moving = moving || v != target
+		return v
+	}
+	for _, id := range []string{"domain", "dinfo", "ca", "cainfo", "folder", "update", "get", "install", "token", "account", "close", "input", "q0", "q1", "q2"} {
+		live := g.live(id)
+		g.hover[id] = step(g.hover[id], b2f(live && g.hot == id))
+		g.press[id] = step(g.press[id], b2f(live && g.hot == id && g.pressed == id))
+		g.focused[id] = step(g.focused[id], b2f(g.focus == id))
+	}
+	if !moving {
+		pKillTimer.Call(g.hwnd, timerDlgAnim)
+		g.animAt = time.Time{}
+	}
+	g.invalidate()
+}
+
+func (g *certWin) setFocus(id string) {
+	if id != "" && !g.live(id) {
+		id = ""
+	}
+	g.focus, g.caretOn = id, true
+	if g.hwnd == 0 {
+		return
+	}
+	pKillTimer.Call(g.hwnd, timerDlgCaret)
+	if id != "" {
+		if blink, _, _ := pGetCaretBlinkTime.Call(); blink != 0 && uint32(blink) != 0xFFFFFFFF {
+			pSetTimer.Call(g.hwnd, timerDlgCaret, blink, 0)
+		}
+	}
+	g.animate()
+}
+
+func (g *certWin) at(x, y int) string {
+	for id, r := range g.ctl {
+		if g.visible(id) && r.contains(x, y) {
+			return id
+		}
+	}
+	return ""
+}
+
+// answer closes the question with a button (-1: the window is closing).
+func (g *certWin) answer(i int) {
+	if g.q == nil {
+		return
+	}
+	reply, text := g.qReply, strings.TrimSpace(string(g.inputBuf))
+	certMu.Lock()
+	certState.q, certState.qReply = nil, nil
+	certMu.Unlock()
+	g.q, g.qReply, g.inputBuf = nil, nil, nil
+	g.layout()
+	g.setFocus("")
+	if reply != nil {
+		reply <- answer{i, text}
+	}
+}
+
+func (g *certWin) click(id string) {
+	if !g.live(id) {
+		return
+	}
+	run := func(f func()) {
+		if f != nil {
+			go f()
+		}
+	}
+	switch id {
+	case "domain", "input":
+		g.setFocus(id)
+	case "get":
+		run(g.app.Get)
+	case "install":
+		run(g.app.Install)
+	case "token":
+		run(g.app.Token)
+	case "account":
+		run(g.app.Account)
+	case "folder":
+		run(g.app.OpenFolder)
+	case "update":
+		run(g.app.Update)
+	case "dinfo":
+		run(g.app.DomainInfo)
+	case "cainfo":
+		run(g.app.AuthorityInfo)
+	case "ca": // the drop-down: the menu's items, under the box
+		var wr rect32
+		pGetWindowRect.Call(g.hwnd, uintptr(unsafe.Pointer(&wr)))
+		b := g.ctl["ca"]
+		g.setFocus("")
+		PopupUnder(int(wr.left)+b.left, int(wr.top)+b.top, int(wr.left)+b.right, int(wr.top)+b.bottom)
+	case "close":
+		closeCert()
+		return
+	default: // q0, q1, q2
+		g.answer(int(id[1] - '0'))
+	}
+	if cw == g {
+		g.animate()
+	}
+}
+
+// typed is one UTF-16 unit typed into the focused box.
+func (g *certWin) typed(c uint16) {
+	var buf *[]rune
+	switch g.focus {
+	case "domain":
+		buf = &g.domainBuf
+	case "input":
+		buf = &g.inputBuf
+	default:
+		return
+	}
+	put := func(r rune) {
+		if len(*buf) >= cwTextMax || !unicode.IsPrint(r) {
+			return
+		}
+		if g.focus == "domain" {
+			r = unicode.ToLower(r)
+			// "*" only as the first character: "*.example.com" means the same as "example.com" here,
+			// whose certificate covers both.
+			if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '*' && len(*buf) == 0) {
+				return
+			}
+		}
+		*buf = append(*buf, r)
+	}
+	switch {
+	case c == 0x08:
+		if n := len(*buf); n > 0 {
+			*buf = (*buf)[:n-1]
+		}
+	case c == 0x7F:
+		*buf = nil
+	case c == 0x16:
+		for _, r := range strings.TrimSpace(clipboardText()) {
+			put(r)
+		}
+	case c < 0x20, c >= 0xD800 && c < 0xE000:
+		return
+	default:
+		put(rune(c))
+	}
+	g.caretOn = true
+	if g.focus == "domain" {
+		d := string(g.domainBuf)
+		certMu.Lock()
+		certState.domain = d
+		certMu.Unlock()
+		if g.app.DomainChanged != nil {
+			go g.app.DomainChanged(d)
+		}
+	}
+	g.invalidate()
+}
+
+func closeCert() {
+	g := cw
+	if g == nil {
+		return
+	}
+	g.answer(-1)
+	cw = nil
+	certMu.Lock()
+	certState.running = false
+	certHwnd = 0
+	pendingQ := certState.qReply
+	certState.q, certState.qReply = nil, nil
+	certMu.Unlock()
+	if pendingQ != nil {
+		pendingQ <- answer{-1, ""}
+	}
+	frame := g.frame
+	from := 0.0
+	if !g.openAt.IsZero() {
+		from = easeOut(float64(time.Since(g.openAt).Microseconds()) / 1000 / openFadeMs)
+	}
+	closed := g.app.Closed
+	fadeOut(g.hwnd, from, func() {
+		frame.free()
+		if closed != nil {
+			go closed()
+		}
+	})
+}
+
+// Status colours, after WinUI's system fills: success, caution, critical.
+func toneColor(tone int, dark bool, pal palette) color {
+	switch {
+	case tone == ToneGood && dark:
+		return color{108, 203, 95, 1}
+	case tone == ToneGood:
+		return color{15, 123, 15, 1}
+	case tone == ToneWarn && dark:
+		return color{252, 225, 0, 1}
+	case tone == ToneWarn:
+		return color{157, 93, 0, 1}
+	case tone == ToneBad:
+		return dlgColorsFor(dark).critical
+	}
+	return pal.muted
+}
+
+// tail is the end of s that fits in w pixels: a long token shows its last characters, as a text box
+// scrolls.
+func tail(s string, w int, tw func(string) int) string {
+	r := []rune(s)
+	for len(r) > 0 && tw(string(r)) > w {
+		r = r[1:]
+	}
+	return string(r)
+}
+
+func (g *certWin) render() {
+	f := g.frame
+	pal := paletteFor(g.dark)
+	if !hasSystemBackdrop() {
+		pal.base, pal.level = color{}, 0
+	}
+	c := dlgColorsFor(g.dark)
+	if pal.level != 0 {
+		f.fillLevel(pal.level, pal.base.a)
+	} else {
+		f.fill(pal.base)
+	}
+	radius := float64(dlgRadius) * float64(g.dpi) / baseDPI
+	big := float64(8) * float64(g.dpi) / baseDPI
+	hl := hairline(g.dpi)
+	f.fillRoundRect(rect{0, g.footerTop, g.w, g.h}, 0, c.footer)
+	f.fillRoundRect(rect{0, g.footerTop, g.w, g.footerTop + hl}, 0, pal.sep)
+	left, right := g.p(dlgPad), g.w-g.p(dlgPad)
+	tw := textWidthAt(g.dpi)
+
+	box := func(id string, on bool) {
+		b := g.ctl[id]
+		fill := mix(c.fieldRest, c.fieldHover, g.hover[id])
+		fill = mix(fill, c.fieldFocus, g.focused[id])
+		border := c.border
+		if !on {
+			fill.a *= 0.5
+			border.a *= 0.5
+		}
+		f.fillRoundRect(b, radius, fill)
+		f.strokeRoundRect(b, radius, float64(hl), border)
+		in := int(radius / 2)
+		if on {
+			f.fillRoundRect(rect{b.left + in, b.bottom - hl, b.right - in, b.bottom}, 0, c.line)
+		}
+		if t := g.focused[id]; t > 0 {
+			acc := g.accent
+			acc.a *= t
+			h := lerpInt(hl, g.p(dipEditLine), t)
+			f.fillRoundRect(rect{b.left + in, b.bottom - h, b.right - in, b.bottom}, 0, acc)
+		}
+	}
+	button := func(id string, primary bool) {
+		r := g.ctl[id]
+		if primary {
+			fill := g.accent
+			fill.a = 1 - 0.1*g.hover[id] - 0.1*g.press[id]
+			f.fillRoundRect(r, radius, fill)
+			return
+		}
+		fill := mix(mix(c.btn, c.btnHover, g.hover[id]), c.btnPressed, g.press[id])
+		border := c.border
+		if !g.live(id) {
+			fill.a *= 0.5
+			border.a *= 0.5
+		}
+		f.fillRoundRect(r, radius, fill)
+		f.strokeRoundRect(r, radius, float64(hl), border)
+	}
+
+	var caretAt rect
+	if g.q == nil {
+		box("domain", !g.busy)
+		card := rect{left, g.cardY, right, g.cardY + g.p(cwCardH)}
+		f.fillRoundRect(card, big, c.btn)
+		f.strokeRoundRect(card, big, float64(hl), c.border)
+		for _, id := range []string{"folder", "update"} { // subtle buttons: a tint on hover
+			if h, pr := g.hover[id], g.press[id]; h+pr > 0 {
+				f.fillRoundRect(g.ctl[id], radius, mix(mix(color{}, c.btnHover, h), c.btnPressed, pr))
+			}
+		}
+		for _, id := range []string{"get", "install"} {
+			r := g.ctl[id]
+			fill := mix(mix(c.btn, c.btnHover, g.hover[id]), c.btnPressed, g.press[id])
+			border := c.border
+			if g.busy {
+				fill.a *= 0.5
+				border.a *= 0.5
+			}
+			f.fillRoundRect(r, big, fill)
+			f.strokeRoundRect(r, big, float64(hl), border)
+		}
+		button("ca", false) // WinUI's ComboBox looks like a button
+		button("dinfo", false)
+		button("cainfo", false)
+		button("token", false)
+		if g.accountBtn != "" {
+			button("account", false)
+		}
+		button("close", false)
+	} else {
+		for i := range g.q.Buttons {
+			button(qid(i), i == 0)
+		}
+		if g.q.Input != "" {
+			box("input", true)
+		}
+	}
+
+	initText()
+	fs := formatsFor(g.dpi)
+	pass := beginText(f)
+	ink := pal.text
+	dim := func(on bool) color {
+		if on {
+			return pal.text
+		}
+		return pal.muted
+	}
+	if g.q == nil {
+		pass.draw(g.app.Title, fs.title, rect{left, g.titleY, right, g.titleY + g.p(dlgTitleH)}, ink)
+		pass.draw(string(rune(0xE896)), fs.rowIcon, g.ctl["update"], mix(dim(!g.busy), pal.muted, g.press["update"])) // Download
+		sy := g.titleY + g.p(dlgTitleH)
+		pass.draw(g.app.Subtitle, fs.text, rect{left, sy, right, sy + g.p(dlgSubtitleH)}, pal.muted)
+
+		d := g.ctl["domain"]
+		pass.draw("Domain", fs.text, rect{left, d.top, d.left - g.p(8), d.bottom}, dim(!g.busy))
+		tb := rect{d.left + g.p(dlgTextPad), d.top, d.right - g.p(dlgTextPad), d.bottom}
+		text := tail(string(g.domainBuf), tb.right-tb.left, tw)
+		if text == "" {
+			pass.draw("example.com or *.example.com", fs.text, tb, pal.muted)
+		} else {
+			pass.draw(text, fs.text, tb, dim(!g.busy))
+		}
+		if g.focus == "domain" {
+			caretAt = rect{tb.left + tw(text), d.top, 0, d.bottom}
+		}
+		cover := "Enter a domain whose DNS is on Cloudflare."
+		if dom := BaseDomain(string(g.domainBuf)); dom != "" {
+			cover = "Wildcard: covers *." + dom + " and " + dom
+		}
+		pass.draw(cover, fs.text, rect{d.left, g.coverY, right, g.coverY + g.p(cwLineH)}, pal.muted)
+
+		ca := g.ctl["ca"]
+		caOn := g.live("ca")
+		pass.draw("Authority", fs.text, rect{left, ca.top, ca.left - g.p(8), ca.bottom}, dim(!g.busy))
+		pass.draw(g.authority, fs.text, rect{ca.left + g.p(dlgTextPad), ca.top, ca.right - g.p(36), ca.bottom}, dim(caOn))
+		pass.draw(string(rune(0xE70D)), fs.small, rect{ca.right - g.p(36), ca.top, ca.right - g.p(8), ca.bottom}, mix(dim(caOn), pal.muted, 0.3))
+		for _, id := range []string{"dinfo", "cainfo"} { // Info, the circled i
+			pass.draw(string(rune(0xE946)), fs.rowIcon, g.ctl[id], mix(dim(!g.busy), pal.muted, g.press[id]))
+		}
+
+		pad := g.p(16)
+		heading := "Certificate next to this app"
+		if g.app.Folder != "" { // test mode keeps its own
+			heading = "Certificate in “" + g.app.Folder + "”"
+		}
+		textR := g.ctl["folder"].left - g.p(8)
+		pass.draw(heading, fs.strong, rect{left + pad, g.cardY + g.p(8), textR, g.cardY + g.p(28)}, ink)
+		pass.draw(g.status, fs.text, rect{left + pad, g.cardY + g.p(28), textR, g.cardY + g.p(48)}, toneColor(g.tone, g.dark, pal))
+		pass.draw(string(rune(0xE838)), fs.rowIcon, g.ctl["folder"], mix(ink, pal.muted, g.press["folder"])) // FolderOpen
+
+		bigText := func(id, icon, title, desc string) {
+			r := g.ctl[id]
+			on := !g.busy
+			pass.draw(icon, fs.rowIcon, rect{r.left + g.p(12), r.top, r.left + g.p(44), r.bottom}, dim(on))
+			x := r.left + g.p(52)
+			pass.draw(title, fs.strong, rect{x, r.top + g.p(12), r.right - pad, r.top + g.p(32)}, dim(on))
+			pass.draw(desc, fs.text, rect{x, r.top + g.p(32), r.right - pad, r.top + g.p(52)}, pal.muted)
+		}
+		bigText("get", string(rune(0xEB95)), "Get SSL Certificate", "Saved next to this app, for QNAP or any server")
+		bigText("install", string(rune(0xE7F4)), "Install for Remote Desktop", "Puts the certificate here on this PC for RDP")
+
+		lines := g.log
+		if len(lines) > cwLogLines {
+			lines = lines[len(lines)-cwLogLines:]
+		}
+		for i, l := range lines {
+			ly := g.logY + g.p(cwLineH*float64(i))
+			lc := pal.muted
+			if i == len(lines)-1 {
+				lc = pal.text
+			}
+			pass.draw(l, fs.text, rect{left, ly, right, ly + g.p(cwLineH)}, lc)
+		}
+		pass.draw("Cloudflare token", fs.center, g.ctl["token"], mix(dim(!g.busy), pal.muted, g.press["token"]))
+		if g.accountBtn != "" {
+			pass.draw(g.accountBtn, fs.center, g.ctl["account"], mix(dim(!g.busy), pal.muted, g.press["account"]))
+		}
+		pass.draw("Close", fs.center, g.ctl["close"], mix(dim(!g.busy), pal.muted, g.press["close"]))
+	} else {
+		q := g.q
+		pass.draw(q.Title, fs.title, rect{left, g.titleY, right, g.titleY + g.p(dlgTitleH)}, ink)
+		bottom := g.footerTop - g.p(dlgSectionGap)
+		if q.Input != "" {
+			bottom = g.qInputY - g.p(cwLineH) - g.p(8)
+			ly := g.qInputY - g.p(cwLineH) - g.p(4)
+			pass.draw(q.Input, fs.text, rect{left, ly, right, ly + g.p(cwLineH)}, ink)
+			b := g.ctl["input"]
+			tb := rect{b.left + g.p(dlgTextPad), b.top, b.right - g.p(dlgTextPad), b.bottom}
+			shown := string(g.inputBuf)
+			if q.Secret {
+				shown = strings.Repeat("•", len(g.inputBuf))
+			}
+			shown = tail(shown, tb.right-tb.left, tw)
+			if shown == "" {
+				pass.draw(q.Hint, fs.text, tb, pal.muted)
+			} else {
+				pass.draw(shown, fs.text, tb, ink)
+			}
+			if g.focus == "input" {
+				caretAt = rect{tb.left + tw(shown), b.top, 0, b.bottom}
+			}
+		}
+		pass.draw(q.Text, fs.wrap, rect{left, g.qTextY, right, bottom}, ink)
+		for i, b := range q.Buttons {
+			bi := ink
+			if i == 0 {
+				bi = c.onAccent
+				bi.a = 1 - 0.3*g.press[qid(i)]
+			} else {
+				bi = mix(ink, pal.muted, g.press[qid(i)])
+			}
+			pass.draw(b, fs.center, g.ctl[qid(i)], bi)
+		}
+	}
+	pass.end()
+	pGdiFlush.Call()
+	if g.q == nil && g.updNew { // a newer version is out: an accent dot on the update button
+		u, d := g.ctl["update"], g.p(7)
+		dot := rect{u.right - g.p(6) - d, u.top + g.p(6), u.right - g.p(6), u.top + g.p(6) + d}
+		f.fillRoundRect(dot, float64(d)/2, g.accent)
+	}
+	if g.focus != "" && g.caretOn && caretAt.bottom > 0 {
+		h := g.p(dipCaretH)
+		y := caretAt.top + (caretAt.bottom-caretAt.top-h)/2
+		f.fillRoundRect(rect{caretAt.left, y, caretAt.left + hl, y + h}, 0, pal.text)
+	}
+}
+
+func (g *certWin) clientPoint(screenX, screenY int) (int, int) {
+	var r rect32
+	pGetWindowRect.Call(g.hwnd, uintptr(unsafe.Pointer(&r)))
+	return screenX - int(r.left), screenY - int(r.top)
+}
+
+func (g *certWin) setHot(id string) {
+	if id != g.hot {
+		g.hot = id
+		g.animate()
+	}
+}
+
+func certProc(hwnd, message, wParam, lParam uintptr) uintptr {
+	g := cw
+	if g != nil && g.hwnd != hwnd {
+		g = nil
+	}
+	switch message {
+	case wmNCCalcSize:
+		if wParam != 0 {
+			return 0
+		}
+	case wmNCHitTest:
+		if g != nil {
+			if x, y := g.clientPoint(int(int16(lParam)), int(int16(lParam>>16))); g.at(x, y) == "" {
+				return htCaption
+			}
+		}
+		return htClient
+	case wmNCPaint:
+		return 0
+	case wmNCActivate:
+		r, _, _ := pDefWindowProc.Call(hwnd, message, wParam, ^uintptr(0))
+		return r
+	case wmEraseBkgnd:
+		return 1
+	case wmPaint:
+		var ps paintStruct
+		dc, _, _ := pBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		if g != nil && g.frame != nil {
+			g.render()
+			const srcCopy = 0x00CC0020
+			pBitBlt.Call(dc, 0, 0, uintptr(g.w), uintptr(g.h), g.frame.dc, 0, 0, srcCopy)
+		}
+		pEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		return 0
+	case wmSetCursor:
+		if g != nil && lParam&0xFFFF == htClient {
+			var pt point
+			pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			if id := g.at(g.clientPoint(int(pt.x), int(pt.y))); (id == "domain" || id == "input") && g.live(id) {
+				beam, _, _ := pLoadCursor.Call(0, 32513)
+				pSetCursor.Call(beam)
+				return 1
+			}
+		}
+	case wmMouseMove:
+		if g != nil {
+			if !g.tracking {
+				tm := trackMouse{flags: tmeLeave, hwnd: hwnd}
+				tm.size = uint32(unsafe.Sizeof(tm))
+				pTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tm)))
+				g.tracking = true
+			}
+			g.setHot(g.at(int(int16(lParam)), int(int16(lParam>>16))))
+		}
+		return 0
+	case wmMouseLeave:
+		if g != nil {
+			g.tracking = false
+			g.setHot("")
+		}
+		return 0
+	case wmLButtonDown:
+		if g != nil {
+			id := g.at(int(int16(lParam)), int(int16(lParam>>16)))
+			g.pressed = id
+			if id == "domain" || id == "input" {
+				g.click(id)
+			} else if id == "" {
+				g.setFocus("")
+			}
+			g.animate()
+		}
+		return 0
+	case wmLButtonUp:
+		if g != nil {
+			id := g.at(int(int16(lParam)), int(int16(lParam>>16)))
+			pressed := g.pressed
+			g.pressed = ""
+			g.animate()
+			if id != "" && id == pressed && id != "domain" && id != "input" {
+				g.click(id)
+			}
+		}
+		return 0
+	case wmKeyDown:
+		if g != nil {
+			switch wParam {
+			case vkReturn:
+				if g.q != nil {
+					g.answer(0)
+				}
+			case vkEscape:
+				if g.q != nil {
+					g.answer(len(g.q.Buttons) - 1)
+				}
+			}
+		}
+		return 0
+	case wmChar:
+		if g != nil && (g.q != nil || !g.busy) {
+			g.typed(uint16(wParam))
+		}
+		return 0
+	case wmTimer:
+		if g == nil {
+			return 0
+		}
+		switch wParam {
+		case timerDlgCaret:
+			g.caretOn = !g.caretOn
+			g.invalidate()
+		case timerDlgAnim:
+			g.animTick()
+		case timerOpen:
+			a := easeOut(float64(time.Since(g.openAt).Microseconds()) / 1000 / openFadeMs)
+			setAlpha(hwnd, a)
+			if a >= 1 {
+				pKillTimer.Call(hwnd, timerOpen)
+			}
+		}
+		return 0
+	case wmDPIChanged:
+		if g != nil {
+			g.dpi = int(wParam & 0xFFFF)
+			g.layout()
+			s := (*rect32)(unsafe.Add(unsafe.Pointer(nil), lParam))
+			g.frame.free()
+			g.frame = newDIB(g.w, g.h)
+			pSetWindowPos.Call(hwnd, 0, uintptr(s.left), uintptr(s.top), uintptr(g.w), uintptr(g.h), swpNoZOrder|swpNoActivate)
+			g.invalidate()
+		}
+		return 0
+	case wmClose:
+		if g != nil && (!g.busy || g.q != nil) {
+			closeCert()
+		}
+		return 0
+	}
+	r, _, _ := pDefWindowProc.Call(hwnd, message, wParam, lParam)
+	return r
+}

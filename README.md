@@ -1,0 +1,100 @@
+# SSL Certificate v1.5
+
+Free SSL certificates for any domain whose DNS is on Cloudflare, from **Let's Encrypt**, **ZeroSSL** or
+**Google Trust Services**, saved as `.crt`/`.key` files for a NAS or any server, and installed on Windows PCs
+for **Remote Desktop** with one click. Each certificate is a **wildcard**: it covers `*.example.com` (every
+name in the domain, such as `home.example.com`) and `example.com` itself.
+
+<img src="docs/screenshot.png" width="480" alt="SSL Certificate: Domain and Authority boxes, the certificate next to the app, Get SSL Certificate and Install for Remote Desktop">
+
+## Download
+
+Get `SSL.Certificate.exe` from [Releases](https://github.com/misal1337/ssl-certificate/releases/latest), the
+only official download. It's one portable exe, code-signed. Put it in a folder of its own: the certificates
+are saved next to it.
+
+## The window
+
+- **Domain**: the domain to get or install a certificate for, typed as `example.com` or `*.example.com`
+  (the same certificate either way: it covers both).
+- **Authority**: who issues it (a drop-down). The choice is remembered.
+- **Certificate next to this app**: the certificate for that domain in the exe's folder, or in a folder
+  inside it (the folder button opens Explorer with it selected), who issued it and how long it is valid.
+  Green while good, yellow when it is time to renew (less than a third of its life left: about 30 days of a
+  90-day certificate), red once expired.
+- **Your own certificate files** can go in that folder too, or in a folder inside it (not
+  **Previous certificate**, which holds replaced ones): any `.crt`, `.cer` or `.pem`, PEM text or DER
+  binary, with its key as a `.key` or `.pem`. The app picks the certificate that covers the domain, has its
+  key there and is valid longest.
+- **Get SSL Certificate** gets a new certificate and saves it next to the exe: `example.com.crt`,
+  `example.com.key`, `intermediate.crt`, `fullchain.crt`. If one is already there and still good, it first
+  offers to install that one for Remote Desktop instead. Before replacing one it warns; the old files move
+  to the **Previous certificate** folder.
+- **Install for Remote Desktop** asks which certificate: the one in this folder (or a new one, when there is
+  none), or **Choose files…** from anywhere: a `.cer`/`.crt`/`.pem` with its `.key` (RSA or EC, not
+  password-protected), a `.pem` holding both, or a `.pfx`/`.p12` with its password. The app checks that the
+  key belongs to the certificate, then, with one UAC prompt, imports it for the computer with its
+  intermediate certificates, lets Remote Desktop's service read its key, makes Remote Desktop present it,
+  and removes the copy from the previous renewal.
+- The **(i)** buttons say what Cloudflare and the picked authority need, with a button that opens the right
+  website.
+- **Cloudflare token** saves, replaces or forgets the API token. **ZeroSSL account** / **Google key** (shown
+  for those authorities) shows or forgets that authority's account on this PC.
+- **Updates:** the download button at the top right. A few seconds after it starts, the app asks GitHub once
+  whether there's a newer release. If there is, the button gets a dot; click it and the app downloads the new
+  exe, checks it against the SHA-256 GitHub publishes for it, swaps it in and restarts. Clicking the button
+  with no dot checks again.
+
+To put the same certificate on all your PCs, copy the folder (exe and certificate files) to each one and
+click **Install for Remote Desktop** there. The authority isn't asked again.
+
+**QNAP**: Control Panel → Security → SSL Certificate & Private Key → Replace Certificate → Import
+Certificate: Certificate = `example.com.crt`, Private Key = `example.com.key`, Intermediate Certificate =
+`intermediate.crt`.
+
+The `.key` file is the certificate's private key, unencrypted: keep the folder private.
+
+## The authorities
+
+| | First time | Limits |
+|---|---|---|
+| Let's Encrypt | nothing | 5 new certificates a week for the same names |
+| ZeroSSL | an e-mail address: the app makes a free ZeroSSL account with it | none for 90-day certificates |
+| Google Trust Services | a one-time key from a Google Cloud project (free), see below | |
+
+All three check the same TXT record and give 90-day certificates.
+
+**Google key**: at console.cloud.google.com make or pick a project and enable the *Public Certificate
+Authority API*. Open Cloud Shell (the `>_` button at the top) and run
+`gcloud publicca external-account-keys create`. It shows `keyId` and `b64MacKey`; paste them when the app
+asks. A key works once, for one account; the app keeps the account afterwards.
+
+## Cloudflare token
+
+Wildcards need a TXT record (`_acme-challenge.example.com`). The app adds it through Cloudflare's API and
+removes it again. Make a token in Cloudflare: My Profile → API Tokens → Create Token → *Edit zone DNS*
+template → Zone Resources: Include → Specific zone (or All zones). The app asks for it the first time and
+keeps it encrypted for your Windows account (DPAPI), with the authorities' account keys and the settings, in
+`%APPDATA%\SSL Certificate`. Those stay on the PC that gets certificates; the folder that goes to other PCs
+only has certificates.
+
+## Test mode
+
+`SSL.Certificate.exe -staging` uses Let's Encrypt's test service: no weekly limit, but browsers don't trust
+its certificates. They are saved in a **Test certificate** subfolder. The other authorities are greyed out
+in test mode.
+
+## Build
+
+`Source\build.ps1` (Go 1.27+) builds into `release\unsigned`; `-Sign` signs it into
+`release\signed\<version>`. `go run ./tools/icon` redraws `icon.png`. `go test` checks that every
+certificate and key format turns into a `.pfx` Windows opens with its key (certutil); `go test -tags live
+-run Directories -v` checks that the three authorities answer. Windows 10/11 x64.
+
+Uses golang.org/x/crypto/acme and software.sslmate.com/src/go-pkcs12. The window
+(`Source\internal\winmenu`) is built on [net-merge](https://github.com/net-merge/net-merge)'s menu code,
+MIT-licensed; its licence is in that folder.
+
+## Licence
+
+[MIT](LICENSE).
