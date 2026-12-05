@@ -1,4 +1,4 @@
-# SSL Certificate v1.6
+# SSL Certificate v1.7
 
 Free SSL certificates for any domain whose DNS you manage (added automatically on Cloudflare, DigitalOcean,
 Hetzner, GoDaddy, Porkbun and Amazon Route 53, by hand anywhere else), from **Let's Encrypt**, **ZeroSSL** or

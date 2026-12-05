@@ -4,7 +4,7 @@
 param([switch]$Sign)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-$version = '1.6'      # the release's version; bump it for every release
+$version = '1.7'      # the release's version; bump it for every release
 $tools = Join-Path $env:USERPROFILE 'wcu-tools'   # portable Go
 if (Test-Path "$tools\go\bin") { $env:PATH = "$tools\go\bin;$env:PATH" }
 $thumb = '37D93907D31141625DE81027CDAAC9AECBCBDF33'

@@ -229,9 +229,13 @@ type certWin struct {
 	pressed   string
 	tracking  bool
 	caretOn   bool
-	focus     string // "domain", "input" or ""
-	domainBuf []rune
-	inputBuf  []rune
+	focus     string // "domain", "input", "qtext" (the question's text, selectable) or ""
+	domain    textField
+	input     textField
+	note      textField // the question's text: read-only, only its selection is used
+	dragging  string    // the box or text a mouse drag is selecting in
+	clk       clicks
+	selBg     color // a selection's background
 	footerTop int
 	titleY    int
 	coverY    int
@@ -285,9 +289,11 @@ func openCert() {
 		wc.size = uint32(unsafe.Sizeof(wc))
 		pRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
 	}
-	g := &certWin{app: *a, dpi: baseDPI, dark: isDark(), domainBuf: []rune(a.Domain),
+	g := &certWin{app: *a, dpi: baseDPI, dark: isDark(),
 		hover: map[string]float64{}, press: map[string]float64{}, focused: map[string]float64{}}
+	g.domain.set(a.Domain)
 	g.accent = accentColor(g.dark, paletteFor(g.dark).accent)
+	g.selBg = selectionColor()
 
 	var pt point
 	pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -350,7 +356,9 @@ func (g *certWin) pull() {
 	certMu.Unlock()
 	if newQ {
 		g.q, g.qReply = q, reply
-		g.inputBuf = []rune(q.Value)
+		g.input.set(q.Value)
+		g.note.set(q.Text)
+		g.note.caret, g.note.anchor = 0, 0
 		g.layout()
 		if q.Input != "" {
 			g.setFocus("input")
@@ -430,7 +438,24 @@ func (g *certWin) layout() {
 		if g.q.Input != "" {
 			g.ctl["input"] = rect{left, g.qInputY, right, g.qInputY + p(dlgCtl)}
 		}
+		// The text, as tall as its lines: it can be selected, and the space under it still drags the window.
+		initText()
+		if g.q.Text != "" && dwFactory != nil {
+			r := g.noteRect()
+			h := min(wrapHeight(g.q.Text, formatsFor(g.dpi).wrap, float64(r.right-r.left)), r.bottom-r.top)
+			g.ctl["qtext"] = rect{r.left, r.top, r.right, r.top + h}
+		}
 	}
+}
+
+// noteRect is where the question's text is laid out: under the title, down to the box or the footer.
+func (g *certWin) noteRect() rect {
+	p := g.p
+	bottom := g.footerTop - p(dlgSectionGap)
+	if g.q != nil && g.q.Input != "" {
+		bottom = g.qInputY - p(cwLineH) - p(8)
+	}
+	return rect{p(dlgPad), g.qTextY, g.w - p(dlgPad), bottom}
 }
 
 func qid(i int) string { return "q" + string(rune('0'+i)) }
@@ -526,11 +551,14 @@ func (g *certWin) answer(i int) {
 	if g.q == nil {
 		return
 	}
-	reply, text := g.qReply, strings.TrimSpace(string(g.inputBuf))
+	reply, text := g.qReply, strings.TrimSpace(g.input.text())
 	certMu.Lock()
 	certState.q, certState.qReply = nil, nil
 	certMu.Unlock()
-	g.q, g.qReply, g.inputBuf = nil, nil, nil
+	g.q, g.qReply = nil, nil
+	g.input.set("")
+	g.note.set("")
+	g.dragging = ""
 	g.layout()
 	g.setFocus("")
 	if reply != nil {
@@ -548,7 +576,7 @@ func (g *certWin) click(id string) {
 		}
 	}
 	switch id {
-	case "domain", "input":
+	case "domain", "input", "qtext":
 		g.setFocus(id)
 	case "get":
 		run(g.app.Get)
@@ -583,50 +611,91 @@ func (g *certWin) click(id string) {
 	}
 }
 
-// typed is one UTF-16 unit typed into the focused box.
-func (g *certWin) typed(c uint16) {
-	var buf *[]rune
-	switch g.focus {
+// box is the edit state of a text box (or of the question's text), nil for anything else.
+func (g *certWin) box(id string) *textField {
+	switch id {
 	case "domain":
-		buf = &g.domainBuf
+		return &g.domain
 	case "input":
-		buf = &g.inputBuf
-	default:
+		return &g.input
+	case "qtext":
+		return &g.note
+	}
+	return nil
+}
+
+// editable says whether typing changes the box: the question's text can only be selected.
+func (g *certWin) editable(id string) bool { return id == "domain" || id == "input" }
+
+// shown is what a box draws: dots for a secret.
+func (g *certWin) shown(id string) []rune {
+	e := g.box(id)
+	if id == "input" && g.q != nil && g.q.Secret {
+		return []rune(strings.Repeat("•", len(e.buf)))
+	}
+	return e.buf
+}
+
+// textRect is the part of a box its text goes in.
+func (g *certWin) textRect(id string) rect {
+	b := g.ctl[id]
+	return rect{b.left + g.p(dlgTextPad), b.top, b.right - g.p(dlgTextPad), b.bottom}
+}
+
+// indexAt is the caret position nearest to x in a box, or to (x, y) in the question's text.
+func (g *certWin) indexAt(id string, x, y int) int {
+	if id == "qtext" {
+		r := g.noteRect()
+		pos := wrapHit(g.q.Text, formatsFor(g.dpi).wrap, float64(r.right-r.left), float64(r.bottom-r.top), x-r.left, y-r.top)
+		return runeIndex(g.q.Text, pos)
+	}
+	tw := textWidthAt(g.dpi)
+	s := g.shown(id)
+	rel := x - g.textRect(id).left + g.box(id).scroll
+	best, bestD := 0, abs(rel)
+	for i := 1; i <= len(s); i++ {
+		if d := abs(rel - tw(string(s[:i]))); d < bestD {
+			best, bestD = i, d
+		}
+	}
+	return best
+}
+
+// pointerDown is a left click on a box or the question's text: caret, Shift+click, double and triple
+// click, and the start of a drag.
+func (g *certWin) pointerDown(id string, x, y int) {
+	e := g.box(id)
+	g.click(id) // focus
+	if g.focus != id {
 		return
 	}
-	put := func(r rune) {
-		if len(*buf) >= cwTextMax || !unicode.IsPrint(r) {
-			return
+	i := g.indexAt(id, x, y)
+	switch g.clk.add(id, x, y) {
+	case 2:
+		e.anchor, e.caret = wordAt(e.buf, i)
+		if id == "input" && g.q != nil && g.q.Secret {
+			e.selectAll()
 		}
-		if g.focus == "domain" {
-			r = unicode.ToLower(r)
-			// "*" only as the first character: "*.example.com" means the same as "example.com" here,
-			// whose certificate covers both.
-			if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || r == '*' && len(*buf) == 0) {
-				return
-			}
+	case 3:
+		if id == "qtext" {
+			e.anchor, e.caret = lineAt(e.buf, i)
+		} else {
+			e.selectAll()
 		}
-		*buf = append(*buf, r)
-	}
-	switch {
-	case c == 0x08:
-		if n := len(*buf); n > 0 {
-			*buf = (*buf)[:n-1]
-		}
-	case c == 0x7F:
-		*buf = nil
-	case c == 0x16:
-		for _, r := range strings.TrimSpace(clipboardText()) {
-			put(r)
-		}
-	case c < 0x20, c >= 0xD800 && c < 0xE000:
-		return
 	default:
-		put(rune(c))
+		e.moveTo(i, keyDown(vkShift))
+		g.dragging = id
+		pSetCapture.Call(g.hwnd)
 	}
 	g.caretOn = true
-	if g.focus == "domain" {
-		d := string(g.domainBuf)
+	g.invalidate()
+}
+
+// edited tells the app the domain box changed.
+func (g *certWin) edited(id string) {
+	g.caretOn = true
+	if id == "domain" {
+		d := g.domain.text()
 		certMu.Lock()
 		certState.domain = d
 		certMu.Unlock()
@@ -635,6 +704,157 @@ func (g *certWin) typed(c uint16) {
 		}
 	}
 	g.invalidate()
+}
+
+// putText inserts typed or pasted text into a box, keeping only what the box takes: a domain is
+// lower case letters, digits, dots and dashes, with "*" only at its start ("*.example.com" means the same
+// as "example.com" here, whose certificate covers both).
+func (g *certWin) putText(id string, s string) {
+	e := g.box(id)
+	a, b := e.sel()
+	room := cwTextMax - (len(e.buf) - (b - a))
+	var keep []rune
+	for _, r := range s {
+		if len(keep) >= room || !unicode.IsPrint(r) {
+			continue
+		}
+		if id == "domain" {
+			r = unicode.ToLower(r)
+			star := r == '*' && a+len(keep) == 0 && !(b < len(e.buf) && e.buf[b] == '*')
+			if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '-' || star) {
+				continue
+			}
+		}
+		keep = append(keep, r)
+	}
+	if len(keep) == 0 && !e.hasSel() {
+		return
+	}
+	e.insert(keep)
+	g.edited(id)
+}
+
+// typed is one UTF-16 unit typed into the focused box (WM_CHAR, which also brings Ctrl+A/C/X/V).
+func (g *certWin) typed(c uint16) {
+	id := g.focus
+	e := g.box(id)
+	if e == nil {
+		return
+	}
+	secret := id == "input" && g.q != nil && g.q.Secret
+	switch {
+	case c == 0x01: // Ctrl+A
+		e.selectAll()
+		g.invalidate()
+		return
+	case c == 0x03: // Ctrl+C (never from a secret box, as in Windows)
+		if e.hasSel() && !secret {
+			SetClipboard(e.selected())
+		}
+		return
+	}
+	if !g.editable(id) {
+		return
+	}
+	switch {
+	case c == 0x18: // Ctrl+X
+		if e.hasSel() && !secret {
+			SetClipboard(e.selected())
+			e.deleteSel()
+			g.edited(id)
+		}
+	case c == 0x16: // Ctrl+V
+		g.putText(id, strings.TrimSpace(clipboardText()))
+	case c == 0x08: // Backspace
+		if !e.deleteSel() {
+			e.deleteRange(e.caret-1, e.caret)
+		}
+		g.edited(id)
+	case c == 0x7F: // Ctrl+Backspace: the word before the caret
+		if !e.deleteSel() {
+			e.deleteRange(wordLeft(e.buf, e.caret), e.caret)
+		}
+		g.edited(id)
+	case c < 0x20, c >= 0xD800 && c < 0xE000:
+		return
+	default:
+		g.putText(id, string(rune(c)))
+	}
+}
+
+// key is a key pressed with a box (or the question's text) focused: moving the caret and selecting, and
+// Delete. It says whether it took the key.
+func (g *certWin) key(vk uintptr) bool {
+	id := g.focus
+	e := g.box(id)
+	if e == nil {
+		return false
+	}
+	shift, ctrl := keyDown(vkShift), keyDown(vkControl)
+	if id == "qtext" { // read-only: the arrows only change the selection, and only with Shift
+		if !shift {
+			return false
+		}
+	}
+	switch vk {
+	case vkLeft:
+		switch {
+		case e.hasSel() && !shift:
+			a, _ := e.sel()
+			e.moveTo(a, false)
+		case ctrl:
+			e.moveTo(wordLeft(e.buf, e.caret), shift)
+		default:
+			e.moveTo(e.caret-1, shift)
+		}
+	case vkRight:
+		switch {
+		case e.hasSel() && !shift:
+			_, b := e.sel()
+			e.moveTo(b, false)
+		case ctrl:
+			e.moveTo(wordRight(e.buf, e.caret), shift)
+		default:
+			e.moveTo(e.caret+1, shift)
+		}
+	case vkHome:
+		e.moveTo(0, shift)
+	case vkEnd:
+		e.moveTo(len(e.buf), shift)
+	case vkDelete:
+		if !g.editable(id) {
+			return false
+		}
+		if !e.deleteSel() {
+			if ctrl {
+				e.deleteRange(e.caret, wordRight(e.buf, e.caret))
+			} else {
+				e.deleteRange(e.caret, e.caret+1)
+			}
+		}
+		g.edited(id)
+		return true
+	default:
+		return false
+	}
+	g.caretOn = true
+	g.invalidate()
+	return true
+}
+
+// fitScroll scrolls a box's text so the caret stays in view, and no further than its end.
+func (g *certWin) fitScroll(id string, tw func(string) int) {
+	e := g.box(id)
+	s := g.shown(id)
+	w := g.textRect(id).right - g.textRect(id).left
+	cx, total := tw(string(s[:e.caret])), tw(string(s))
+	if cx-e.scroll > w {
+		e.scroll = cx - w
+	}
+	if cx-e.scroll < 0 {
+		e.scroll = cx
+	}
+	e.scroll = max(0, min(e.scroll, total+g.p(2)-w))
 }
 
 func closeCert() {
@@ -682,16 +902,6 @@ func toneColor(tone int, dark bool, pal palette) color {
 		return dlgColorsFor(dark).critical
 	}
 	return pal.muted
-}
-
-// tail is the end of s that fits in w pixels: a long token shows its last characters, as a text box
-// scrolls.
-func tail(s string, w int, tw func(string) int) string {
-	r := []rune(s)
-	for len(r) > 0 && tw(string(r)) > w {
-		r = r[1:]
-	}
-	return string(r)
 }
 
 func (g *certWin) render() {
@@ -754,9 +964,31 @@ func (g *certWin) render() {
 		f.strokeRoundRect(r, radius, float64(hl), border)
 	}
 
+	// A selection: the accent colour behind it, its text drawn again on top in the accent's text colour.
+	type selArea struct {
+		r    rect // where the highlight is
+		clip rect // what it may cover
+	}
+	var sels []selArea
+	boxSel := func(id string) {
+		e := g.box(id)
+		if g.focus != id || !e.hasSel() {
+			return
+		}
+		s, tb := g.shown(id), g.textRect(id)
+		a, b := e.sel()
+		x0 := tb.left - e.scroll
+		r := rect{x0 + tw(string(s[:a])), tb.top + g.p(6), x0 + tw(string(s[:b])), tb.bottom - g.p(6)}
+		sels = append(sels, selArea{r: r, clip: tb})
+	}
+	if g.focus == "domain" || g.focus == "input" {
+		g.fitScroll(g.focus, tw)
+	}
+
 	var caretAt rect
 	if g.q == nil {
 		box("domain", !g.busy)
+		boxSel("domain")
 		card := rect{left, g.cardY, right, g.cardY + g.p(cwCardH)}
 		f.fillRoundRect(card, big, c.btn)
 		f.strokeRoundRect(card, big, float64(hl), c.border)
@@ -790,6 +1022,22 @@ func (g *certWin) render() {
 		}
 		if g.q.Input != "" {
 			box("input", true)
+			boxSel("input")
+		}
+		if g.focus == "qtext" && g.note.hasSel() {
+			nr := g.noteRect()
+			a, b := g.note.sel()
+			for _, r := range wrapRects(g.q.Text, formatsFor(g.dpi).wrap, float64(nr.right-nr.left), float64(nr.bottom-nr.top),
+				utf16Index(g.q.Text, a), utf16Index(g.q.Text, b)) {
+				r = rect{r.left + nr.left, r.top + nr.top, r.right + nr.left, r.bottom + nr.top}
+				sels = append(sels, selArea{r: r, clip: nr})
+			}
+		}
+	}
+	for _, s := range sels {
+		r := rect{max(s.r.left, s.clip.left), s.r.top, min(s.r.right, s.clip.right), s.r.bottom}
+		if r.right > r.left {
+			f.fillRoundRect(r, 0, g.selBg)
 		}
 	}
 
@@ -803,6 +1051,32 @@ func (g *certWin) render() {
 		}
 		return pal.muted
 	}
+	// onSel draws text again in the selection's colour, inside each highlight that lies in area.
+	onSel := func(area rect, drawAgain func(c color)) {
+		for _, s := range sels {
+			r := rect{max(s.r.left, area.left), max(s.r.top, area.top), min(s.r.right, area.right), min(s.r.bottom, area.bottom)}
+			if r.right > r.left && r.bottom > r.top {
+				pass.clip(r)
+				drawAgain(color{255, 255, 255, 1})
+				pass.unclip()
+			}
+		}
+	}
+	// boxText draws a box's text scrolled to keep the caret in view (or its grey hint when empty), and
+	// says where the caret goes.
+	boxText := func(id, hint string, ink color) rect {
+		e, s, tb := g.box(id), g.shown(id), g.textRect(id)
+		if len(s) == 0 {
+			pass.draw(hint, fs.text, tb, pal.muted)
+			return rect{tb.left, tb.top, 0, tb.bottom}
+		}
+		full := rect{tb.left - e.scroll, tb.top, tb.left - e.scroll + tw(string(s)) + g.p(8), tb.bottom}
+		pass.clip(tb)
+		pass.draw(string(s), fs.text, full, ink)
+		pass.unclip()
+		onSel(tb, func(c color) { pass.draw(string(s), fs.text, full, c) })
+		return rect{tb.left - e.scroll + tw(string(s[:e.caret])), tb.top, 0, tb.bottom}
+	}
 	if g.q == nil {
 		pass.draw(g.app.Title, fs.title, rect{left, g.titleY, right, g.titleY + g.p(dlgTitleH)}, ink)
 		pass.draw(string(rune(0xE896)), fs.rowIcon, g.ctl["update"], mix(dim(!g.busy), pal.muted, g.press["update"])) // Download
@@ -811,18 +1085,11 @@ func (g *certWin) render() {
 
 		d := g.ctl["domain"]
 		pass.draw("Domain", fs.text, rect{left, d.top, d.left - g.p(8), d.bottom}, dim(!g.busy))
-		tb := rect{d.left + g.p(dlgTextPad), d.top, d.right - g.p(dlgTextPad), d.bottom}
-		text := tail(string(g.domainBuf), tb.right-tb.left, tw)
-		if text == "" {
-			pass.draw("example.com or *.example.com", fs.text, tb, pal.muted)
-		} else {
-			pass.draw(text, fs.text, tb, dim(!g.busy))
-		}
-		if g.focus == "domain" {
-			caretAt = rect{tb.left + tw(text), d.top, 0, d.bottom}
+		if at := boxText("domain", "example.com or *.example.com", dim(!g.busy)); g.focus == "domain" {
+			caretAt = at
 		}
 		cover := "Enter a domain whose DNS you manage."
-		if dom := BaseDomain(string(g.domainBuf)); dom != "" {
+		if dom := BaseDomain(g.domain.text()); dom != "" {
 			cover = "Wildcard: covers *." + dom + " and " + dom
 		}
 		pass.draw(cover, fs.text, rect{d.left, g.coverY, right, g.coverY + g.p(cwLineH)}, pal.muted)
@@ -882,23 +1149,15 @@ func (g *certWin) render() {
 			bottom = g.qInputY - g.p(cwLineH) - g.p(8)
 			ly := g.qInputY - g.p(cwLineH) - g.p(4)
 			pass.draw(q.Input, fs.text, rect{left, ly, right, ly + g.p(cwLineH)}, ink)
-			b := g.ctl["input"]
-			tb := rect{b.left + g.p(dlgTextPad), b.top, b.right - g.p(dlgTextPad), b.bottom}
-			shown := string(g.inputBuf)
-			if q.Secret {
-				shown = strings.Repeat("•", len(g.inputBuf))
-			}
-			shown = tail(shown, tb.right-tb.left, tw)
-			if shown == "" {
-				pass.draw(q.Hint, fs.text, tb, pal.muted)
-			} else {
-				pass.draw(shown, fs.text, tb, ink)
-			}
-			if g.focus == "input" {
-				caretAt = rect{tb.left + tw(shown), b.top, 0, b.bottom}
+			if at := boxText("input", q.Hint, ink); g.focus == "input" {
+				caretAt = at
 			}
 		}
-		pass.draw(q.Text, fs.wrap, rect{left, g.qTextY, right, bottom}, ink)
+		nr := rect{left, g.qTextY, right, bottom}
+		pass.draw(q.Text, fs.wrap, nr, ink)
+		if g.focus == "qtext" {
+			onSel(nr, func(c color) { pass.draw(q.Text, fs.wrap, nr, c) })
+		}
 		for i, b := range q.Buttons {
 			bi := ink
 			if i == 0 {
@@ -975,7 +1234,7 @@ func certProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		if g != nil && lParam&0xFFFF == htClient {
 			var pt point
 			pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-			if id := g.at(g.clientPoint(int(pt.x), int(pt.y))); (id == "domain" || id == "input") && g.live(id) {
+			if id := g.at(g.clientPoint(int(pt.x), int(pt.y))); (g.box(id) != nil || g.dragging != "") && (g.live(id) || g.dragging != "") {
 				beam, _, _ := pLoadCursor.Call(0, 32513)
 				pSetCursor.Call(beam)
 				return 1
@@ -989,7 +1248,18 @@ func certProc(hwnd, message, wParam, lParam uintptr) uintptr {
 				pTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tm)))
 				g.tracking = true
 			}
-			g.setHot(g.at(int(int16(lParam)), int(int16(lParam>>16))))
+			x, y := int(int16(lParam)), int(int16(lParam>>16))
+			if g.dragging != "" { // selecting: the caret follows the pointer, even outside the box
+				if e := g.box(g.dragging); e != nil {
+					if i := g.indexAt(g.dragging, x, y); i != e.caret {
+						e.moveTo(i, true)
+						g.caretOn = true
+						g.invalidate()
+					}
+				}
+				return 0
+			}
+			g.setHot(g.at(x, y))
 		}
 		return 0
 	case wmMouseLeave:
@@ -1000,10 +1270,11 @@ func certProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmLButtonDown:
 		if g != nil {
-			id := g.at(int(int16(lParam)), int(int16(lParam>>16)))
+			x, y := int(int16(lParam)), int(int16(lParam>>16))
+			id := g.at(x, y)
 			g.pressed = id
-			if id == "domain" || id == "input" {
-				g.click(id)
+			if g.box(id) != nil {
+				g.pointerDown(id, x, y)
 			} else if id == "" {
 				g.setFocus("")
 			}
@@ -1012,17 +1283,24 @@ func certProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmLButtonUp:
 		if g != nil {
+			if g.dragging != "" {
+				g.dragging = ""
+				pReleaseCapture.Call()
+			}
 			id := g.at(int(int16(lParam)), int(int16(lParam>>16)))
 			pressed := g.pressed
 			g.pressed = ""
 			g.animate()
-			if id != "" && id == pressed && id != "domain" && id != "input" {
+			if id != "" && id == pressed && g.box(id) == nil {
 				g.click(id)
 			}
 		}
 		return 0
 	case wmKeyDown:
 		if g != nil {
+			if (g.q != nil || !g.busy) && g.key(wParam) {
+				return 0
+			}
 			switch wParam {
 			case vkReturn:
 				if g.q != nil {
