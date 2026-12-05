@@ -38,12 +38,13 @@ type authority struct {
 	eab        eabKind
 	weekly     bool // Let's Encrypt's 5 new certificates a week for the same names
 	accountBtn string
+	folder     string // its certificates' folder, next to the exe
 }
 
 var authorities = []authority{
-	{id: "letsencrypt", name: "Let's Encrypt", dir: acme.LetsEncryptURL, stagingDir: stagingURL, weekly: true},
-	{id: "zerossl", name: "ZeroSSL", dir: "https://acme.zerossl.com/v2/DV90", eab: eabEmail, accountBtn: "ZeroSSL account"},
-	{id: "google", name: "Google Trust Services", dir: "https://dv.acme-v02.api.pki.goog/directory", eab: eabPasted, accountBtn: "Google key"},
+	{id: "letsencrypt", name: "Let's Encrypt", dir: acme.LetsEncryptURL, stagingDir: stagingURL, weekly: true, folder: "Let's Encrypt SSL"},
+	{id: "zerossl", name: "ZeroSSL", dir: "https://acme.zerossl.com/v2/DV90", eab: eabEmail, accountBtn: "ZeroSSL account", folder: "Zero SSL"},
+	{id: "google", name: "Google Trust Services", dir: "https://dv.acme-v02.api.pki.goog/directory", eab: eabPasted, accountBtn: "Google key", folder: "Google SSL"},
 }
 
 func authorityByID(id string) authority {
@@ -187,19 +188,28 @@ func googleBinding() (*acme.ExternalAccountBinding, string, error) {
 		if problem != "" {
 			text = problem + "\n\n" + how
 		}
-		i, kid := winmenu.Ask(winmenu.Question{Title: "Google key: keyId", Text: text,
-			Input: "keyId", Hint: "Paste keyId", Buttons: []string{"Next", "Cancel"}})
+		i, pasted := winmenu.Ask(winmenu.Question{Title: "Google key: keyId", Text: text,
+			Input: "keyId", Hint: "Paste keyId (or all that gcloud showed)", Buttons: []string{"Next", "Cancel"}})
 		if i != 0 {
 			return nil, "", errCancelled
 		}
-		i, mac := winmenu.Ask(winmenu.Question{Title: "Google key: b64MacKey", Text: how,
-			Input: "b64MacKey", Hint: "Paste b64MacKey", Secret: true, Buttons: []string{"Continue", "Cancel"}})
-		if i != 0 {
-			return nil, "", errCancelled
+		kid, mac := parseGoogleKey(pasted)
+		if mac == "" { // only keyId was pasted
+			var typed string
+			i, typed = winmenu.Ask(winmenu.Question{Title: "Google key: b64MacKey", Text: how,
+				Input: "b64MacKey", Hint: "Paste b64MacKey", Secret: true, Buttons: []string{"Continue", "Cancel"}})
+			if i != 0 {
+				return nil, "", errCancelled
+			}
+			if _, m := parseGoogleKey(typed); m != "" {
+				mac = m
+			} else {
+				mac = strings.Trim(strings.TrimSpace(typed), `"'[]`)
+			}
 		}
 		key, err := decodeHMAC(mac)
-		if kid == "" || err != nil {
-			problem = "keyId or b64MacKey is missing or wrong; paste both again."
+		if !keyIDChars(kid) || err != nil {
+			problem = "keyId or b64MacKey is missing or wrong; paste both again (only the values, or everything gcloud showed)."
 			continue
 		}
 		// Google's accounts need a contact ("Accounts must have at least one contact"): an e-mail
@@ -219,7 +229,7 @@ func googleBinding() (*acme.ExternalAccountBinding, string, error) {
 			}
 			note = "That isn't an e-mail address.\n\nGoogle Trust Services needs an e-mail address for the account."
 		}
-		return &acme.ExternalAccountBinding{KID: strings.TrimSpace(kid), Key: key}, email, nil
+		return &acme.ExternalAccountBinding{KID: kid, Key: key}, email, nil
 	}
 }
 
@@ -227,6 +237,49 @@ func googleBinding() (*acme.ExternalAccountBinding, string, error) {
 func isEmail(s string) bool {
 	at := strings.LastIndex(s, "@")
 	return at > 0 && strings.Contains(s[at:], ".") && !strings.ContainsAny(s, " \t,;")
+}
+
+// parseGoogleKey reads what was pasted for Google's key: the keyId alone, or gcloud's output (or part of
+// it) with its keyId: and b64MacKey: labels, in any order, on one line or several, quoted or not.
+func parseGoogleKey(s string) (kid, mac string) {
+	f := strings.Fields(strings.NewReplacer(`"`, " ", "'", " ", ",", " ", "{", " ", "}", " ", "[", " ", "]", " ").Replace(s))
+	for i := len(f) - 1; i > 0; i-- { // `"keyId": x` leaves the colon on its own: put it back on the name
+		if strings.HasPrefix(f[i], ":") {
+			f[i-1] += f[i]
+			f = append(f[:i], f[i+1:]...)
+		}
+	}
+	labelled := false
+	for i := 0; i < len(f); i++ {
+		name, val, ok := strings.Cut(f[i], ":")
+		if !ok {
+			continue
+		}
+		if val == "" && i+1 < len(f) {
+			i++
+			val = f[i]
+		}
+		switch strings.ToLower(name) {
+		case "keyid", "key_id":
+			kid, labelled = val, true
+		case "b64mackey", "b64_mac_key", "hmackey":
+			mac, labelled = val, true
+		}
+	}
+	if !labelled && len(f) > 0 {
+		kid = f[0]
+	}
+	return kid, mac
+}
+
+// keyIDChars: a keyId is letters, digits, - and _ only, so anything else came along with the paste.
+func keyIDChars(s string) bool {
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // decodeHMAC reads an EAB HMAC key: base64url, with or without padding.

@@ -51,11 +51,18 @@ type Question struct {
 	Hint        string   // the empty box's grey hint
 	Secret      bool     // the box shows dots
 	Value       string   // what the box starts with
+
+	// A drop-down list in place of the box: Label names it, Choice is the one picked at first. AskChoice
+	// says which was picked.
+	Label   string
+	Choices []string
+	Choice  int
 }
 
 type answer struct {
 	button int
 	text   string
+	pick   int
 }
 
 var (
@@ -190,17 +197,28 @@ func BaseDomain(d string) string {
 // Ask shows a question in the window and waits for the answer: the button's index (-1 when the
 // window closed) and what was typed in the box. Call it from the app's goroutines, never the menu's.
 func Ask(q Question) (int, string) {
+	a := ask(q)
+	return a.button, a.text
+}
+
+// AskChoice shows a question with a drop-down list (q.Choices) and says which button closed it (-1 when
+// the window closed) and which choice was picked.
+func AskChoice(q Question) (int, int) {
+	a := ask(q)
+	return a.button, a.pick
+}
+
+func ask(q Question) answer {
 	reply := make(chan answer, 1)
 	certMu.Lock()
 	if !certState.running {
 		certMu.Unlock()
-		return -1, ""
+		return answer{button: -1}
 	}
 	certState.q, certState.qReply, certState.qNew = &q, reply, true
 	certMu.Unlock()
 	certChanged()
-	a := <-reply
-	return a.button, a.text
+	return <-reply
 }
 
 // Sizes in dips.
@@ -235,6 +253,7 @@ type certWin struct {
 	note      textField // the question's text: read-only, only its selection is used
 	dragging  string    // the box or text a mouse drag is selecting in
 	clk       clicks
+	pick      int   // the question's drop-down: the choice picked
 	selBg     color // a selection's background
 	footerTop int
 	titleY    int
@@ -357,6 +376,7 @@ func (g *certWin) pull() {
 	if newQ {
 		g.q, g.qReply = q, reply
 		g.input.set(q.Value)
+		g.pick = max(0, min(q.Choice, len(q.Choices)-1))
 		g.note.set(q.Text)
 		g.note.caret, g.note.anchor = 0, 0
 		g.layout()
@@ -437,6 +457,8 @@ func (g *certWin) layout() {
 		}
 		if g.q.Input != "" {
 			g.ctl["input"] = rect{left, g.qInputY, right, g.qInputY + p(dlgCtl)}
+		} else if len(g.q.Choices) > 0 {
+			g.ctl["qpick"] = rect{left, g.qInputY, right, g.qInputY + p(dlgCtl)}
 		}
 		// The text, as tall as its lines: it can be selected, and the space under it still drags the window.
 		initText()
@@ -452,7 +474,7 @@ func (g *certWin) layout() {
 func (g *certWin) noteRect() rect {
 	p := g.p
 	bottom := g.footerTop - p(dlgSectionGap)
-	if g.q != nil && g.q.Input != "" {
+	if g.q != nil && (g.q.Input != "" || len(g.q.Choices) > 0) {
 		bottom = g.qInputY - p(cwLineH) - p(8)
 	}
 	return rect{p(dlgPad), g.qTextY, g.w - p(dlgPad), bottom}
@@ -507,7 +529,7 @@ func (g *certWin) animTick() {
 		moving = moving || v != target
 		return v
 	}
-	for _, id := range []string{"domain", "dinfo", "ca", "cainfo", "folder", "update", "get", "install", "token", "account", "close", "input", "q0", "q1", "q2", "q3"} {
+	for _, id := range []string{"domain", "dinfo", "ca", "cainfo", "folder", "update", "get", "install", "token", "account", "close", "input", "qpick", "q0", "q1", "q2", "q3"} {
 		live := g.live(id)
 		g.hover[id] = step(g.hover[id], b2f(live && g.hot == id))
 		g.press[id] = step(g.press[id], b2f(live && g.hot == id && g.pressed == id))
@@ -551,7 +573,7 @@ func (g *certWin) answer(i int) {
 	if g.q == nil {
 		return
 	}
-	reply, text := g.qReply, strings.TrimSpace(g.input.text())
+	reply, text, pick := g.qReply, strings.TrimSpace(g.input.text()), g.pick
 	certMu.Lock()
 	certState.q, certState.qReply = nil, nil
 	certMu.Unlock()
@@ -562,7 +584,7 @@ func (g *certWin) answer(i int) {
 	g.layout()
 	g.setFocus("")
 	if reply != nil {
-		reply <- answer{i, text}
+		reply <- answer{i, text, pick}
 	}
 }
 
@@ -603,6 +625,22 @@ func (g *certWin) click(id string) {
 	case "close":
 		closeCert()
 		return
+	case "qpick": // the question's drop-down: its choices, under the box
+		var wr rect32
+		pGetWindowRect.Call(g.hwnd, uintptr(unsafe.Pointer(&wr)))
+		b := g.ctl["qpick"]
+		g.setFocus("")
+		q := g.q
+		var rows []*Item
+		for i, c := range q.Choices {
+			rows = append(rows, pickRow(c, i == g.pick, func() {
+				if cw == g && g.q == q {
+					g.pick = i
+					g.invalidate()
+				}
+			}))
+		}
+		contextMenu(rows, rect{int(wr.left) + b.left, int(wr.top) + b.top, int(wr.left) + b.right, int(wr.top) + b.bottom})
 	default: // q0 … q3
 		g.answer(int(id[1] - '0'))
 	}
@@ -707,8 +745,8 @@ func (g *certWin) rightDown(id string, x, y int) {
 }
 
 // contextMenu is the right-click menu of the focused box (or text): Cut, Copy, Paste, Select all.
-// (x, y) is where it opens, in screen pixels.
-func (g *certWin) contextMenu(x, y int) {
+// It opens under at, in screen pixels.
+func (g *certWin) contextMenu(at rect) {
 	id := g.focus
 	e := g.box(id)
 	if e == nil {
@@ -732,7 +770,7 @@ func (g *certWin) contextMenu(x, y int) {
 		rows = append(rows, menuRow("Paste", clipboardText() != "", run(0x16)))
 	}
 	rows = append(rows, menuRow("", false, nil), menuRow("Select all", len(e.buf) > 0, run(0x01)))
-	contextMenu(rows, x, y)
+	contextMenu(rows, at)
 }
 
 // edited tells the app the domain box changed.
@@ -759,6 +797,12 @@ func (g *certWin) putText(id string, s string) {
 	room := cwTextMax - (len(e.buf) - (b - a))
 	var keep []rune
 	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' { // pasted lines run on with a space, not glued together
+			if len(keep) == 0 || keep[len(keep)-1] == ' ' || id == "domain" {
+				continue
+			}
+			r = ' '
+		}
 		if len(keep) >= room || !unicode.IsPrint(r) {
 			continue
 		}
@@ -915,7 +959,7 @@ func closeCert() {
 	certState.q, certState.qReply = nil, nil
 	certMu.Unlock()
 	if pendingQ != nil {
-		pendingQ <- answer{-1, ""}
+		pendingQ <- answer{button: -1}
 	}
 	frame := g.frame
 	from := 0.0
@@ -1068,6 +1112,9 @@ func (g *certWin) render() {
 			box("input", true)
 			boxSel("input")
 		}
+		if len(g.q.Choices) > 0 {
+			button("qpick", false) // like the Authority box
+		}
 		if g.focus == "qtext" && g.note.hasSel() {
 			nr := g.noteRect()
 			a, b := g.note.sel()
@@ -1165,8 +1212,8 @@ func (g *certWin) render() {
 			pass.draw(title, fs.strong, rect{x, r.top + g.p(12), r.right - pad, r.top + g.p(32)}, dim(on))
 			pass.draw(desc, fs.text, rect{x, r.top + g.p(32), r.right - pad, r.top + g.p(52)}, pal.muted)
 		}
-		bigText("get", string(rune(0xEB95)), "Get SSL Certificate", "Saved next to this app, for QNAP or any server")
-		bigText("install", string(rune(0xE7F4)), "Install for Remote Desktop", "Puts the certificate here on this PC for RDP")
+		bigText("get", string(rune(0xEB95)), "Get SSL Certificate", "Saved next to this app, in a folder per authority")
+		bigText("install", string(rune(0xE7F4)), "Install for Remote Desktop", "Pick a certificate here and use it for RDP on this PC")
 
 		lines := g.log
 		if len(lines) > cwLogLines {
@@ -1189,6 +1236,14 @@ func (g *certWin) render() {
 		q := g.q
 		pass.draw(q.Title, fs.title, rect{left, g.titleY, right, g.titleY + g.p(dlgTitleH)}, ink)
 		bottom := g.footerTop - g.p(dlgSectionGap)
+		if len(q.Choices) > 0 {
+			bottom = g.qInputY - g.p(cwLineH) - g.p(8)
+			ly := g.qInputY - g.p(cwLineH) - g.p(4)
+			pass.draw(q.Label, fs.text, rect{left, ly, right, ly + g.p(cwLineH)}, ink)
+			pk := g.ctl["qpick"]
+			pass.draw(q.Choices[g.pick], fs.text, rect{pk.left + g.p(dlgTextPad), pk.top, pk.right - g.p(36), pk.bottom}, ink)
+			pass.draw(string(rune(0xE70D)), fs.small, rect{pk.right - g.p(36), pk.top, pk.right - g.p(8), pk.bottom}, mix(ink, pal.muted, 0.3))
+		}
 		if q.Input != "" {
 			bottom = g.qInputY - g.p(cwLineH) - g.p(8)
 			ly := g.qInputY - g.p(cwLineH) - g.p(4)
@@ -1359,7 +1414,7 @@ func certProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			} else if id := g.at(g.clientPoint(x, y)); id != g.focus {
 				break // not over the focused box: nothing to offer
 			}
-			g.contextMenu(x, y)
+			g.contextMenu(rect{x, y, x, y})
 			return 0
 		}
 	case wmKeyDown:

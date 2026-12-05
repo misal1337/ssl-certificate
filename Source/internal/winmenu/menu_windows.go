@@ -671,14 +671,14 @@ func PopupUnder(left, top, right, bottom int) {
 // ctxItems are the rows of the context menu about to open, in place of the app's menu. Menu thread only.
 var ctxItems []*Item
 
-// contextMenu opens a menu of items at (x, y) in screen pixels, as a right-click menu: below and to the
-// right of the point, or above it near the bottom of the screen. Call it on the menu thread.
-func contextMenu(items []*Item, x, y int) {
+// contextMenu opens a menu of items under the box at (screen pixels), at least as wide, or above it near the
+// bottom of the screen: a right-click menu (a box of no size: the point) or a drop-down. Menu thread only.
+func contextMenu(items []*Item, at rect) {
 	if len(levels) > 0 {
 		dismiss()
 	}
 	ctxItems = items
-	dropAnchor.Store(&rect{x, y, x, y})
+	dropAnchor.Store(&at)
 	openRoot()
 }
 
@@ -689,6 +689,13 @@ func menuRow(title string, enabled bool, action func()) *Item {
 	}
 	it := newItem(title, false)
 	it.disabled, it.action = !enabled, action
+	return it
+}
+
+// pickRow is a drop-down's row: a check mark on the one picked.
+func pickRow(title string, checked bool, action func()) *Item {
+	it := newItem(title, checked)
+	it.checkable, it.action = true, action
 	return it
 }
 

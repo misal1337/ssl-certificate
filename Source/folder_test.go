@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -92,6 +93,32 @@ func TestFolderFindsUsersFiles(t *testing.T) {
 	os.WriteFile(filepath.Join(prev, "prev.test.crt"), pemOf("CERTIFICATE", old.Raw), 0o600)
 	if f, _ = findCert("prev.test"); f != nil {
 		t.Fatal("a replaced certificate in Previous certificate was used")
+	}
+
+	// Two levels down: an authority's folder, and the Previous certificate folder in it. The replaced one
+	// is only in the list for Remote Desktop, after the current one.
+	gts := filepath.Join(certDirForTest, "Google SSL")
+	os.MkdirAll(filepath.Join(gts, previousDir), 0o755)
+	k6, _ := rsa.GenerateKey(rand.Reader, 2048)
+	cur := certFor(t, k6, time.Now().Add(80*24*time.Hour), "*.deep.test", "deep.test")
+	os.WriteFile(filepath.Join(gts, "deep.test.crt"), pemOf("CERTIFICATE", cur.Raw), 0o600)
+	os.WriteFile(filepath.Join(gts, "fullchain.crt"), pemOf("CERTIFICATE", cur.Raw), 0o600)
+	os.WriteFile(filepath.Join(gts, "deep.test.key"), pemOf("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(k6)), 0o600)
+	k7, _ := rsa.GenerateKey(rand.Reader, 2048)
+	older := certFor(t, k7, time.Now().Add(20*24*time.Hour), "*.deep.test", "deep.test")
+	os.WriteFile(filepath.Join(gts, previousDir, "deep.test.crt"), pemOf("CERTIFICATE", older.Raw), 0o600)
+	os.WriteFile(filepath.Join(gts, previousDir, "deep.test.key"), pemOf("RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(k7)), 0o600)
+	if f, err = findCert("deep.test"); err != nil || f.certFile != filepath.Join(gts, "deep.test.crt") || shownName(f, "deep.test") != "" {
+		t.Fatalf("authority folder: %v %v", err, f)
+	}
+	var deep []string
+	for _, f := range listCerts() {
+		if mainName(f.set.leaf) == "deep.test" {
+			deep = append(deep, whereIs(f)+"|"+filepath.Base(f.certFile))
+		}
+	}
+	if want := []string{"Google SSL|deep.test.crt", filepath.Join("Google SSL", previousDir) + "|deep.test.crt"}; strings.Join(deep, ",") != strings.Join(want, ",") {
+		t.Fatalf("list: %v, want %v", deep, want)
 	}
 
 	// One .pem with certificate and key together.

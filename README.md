@@ -21,19 +21,22 @@ are saved next to it.
   (the same certificate either way: it covers both).
 - **Authority**: who issues it (a drop-down). The choice is remembered.
 - **Certificate next to this app**: the certificate for that domain in the exe's folder, or in a folder
-  inside it (the folder button opens Explorer with it selected), who issued it and how long it is valid.
-  Green while good, yellow when it is time to renew (less than a third of its life left: about 30 days of a
-  90-day certificate), red once expired.
-- **Your own certificate files** can go in that folder too, or in a folder inside it (not
-  **Previous certificate**, which holds replaced ones): any `.crt`, `.cer` or `.pem`, PEM text or DER
-  binary, with its key as a `.key` or `.pem`. The app picks the certificate that covers the domain, has its
-  key there and is valid longest.
-- **Get SSL Certificate** gets a new certificate and saves it next to the exe: `example.com.crt`,
-  `example.com.key`, `intermediate.crt`, `fullchain.crt`. If one is already there and still good, it first
-  offers to install that one for Remote Desktop instead. Before replacing one it warns; the old files move
-  to the **Previous certificate** folder.
-- **Install for Remote Desktop** asks which certificate: the one in this folder (or a new one, when there is
-  none), or **Choose files…** from anywhere: a `.cer`/`.crt`/`.pem` with its `.key` (RSA or EC, not
+  inside it, up to two levels down (the folder button opens Explorer with it selected), who issued it and
+  how long it is valid. Green while good, yellow when it is time to renew (less than a third of its life
+  left: about 30 days of a 90-day certificate), red once expired.
+- **Your own certificate files** can go in that folder too, or in a folder inside it: any `.crt`, `.cer` or
+  `.pem`, PEM text or DER binary, with its key as a `.key` or `.pem`. The app picks the certificate that
+  covers the domain, has its key there and is valid longest (not a replaced one in a
+  **Previous certificate** folder).
+- **Get SSL Certificate** gets a new certificate and saves it in the authority's folder next to the exe,
+  **Let's Encrypt SSL**, **Zero SSL** or **Google SSL**: `example.com.crt`, `example.com.key`,
+  `intermediate.crt`, `fullchain.crt`. If the domain already has a certificate with more than a month and a
+  half left, it says so first, with the authorities' limits, and offers to install that one for Remote
+  Desktop instead. A new one replaces the files in that authority's folder; the old ones move to the
+  **Previous certificate** folder inside it.
+- **Install for Remote Desktop** lists every certificate (with its key) next to the exe and in the folders
+  in it, two levels down, in a drop-down, valid longest first, with the domain's own picked; or
+  **Choose files…** from anywhere: a `.cer`/`.crt`/`.pem` with its `.key` (RSA or EC, not
   password-protected), a `.pem` holding both, or a `.pfx`/`.p12` with its password. The app checks that the
   key belongs to the certificate, then, with one UAC prompt, imports it for the computer with its
   intermediate certificates, lets Remote Desktop's service read its key, makes Remote Desktop present it,
@@ -61,16 +64,16 @@ The `.key` file is the certificate's private key, unencrypted: keep the folder p
 
 | | First time | Limits |
 |---|---|---|
-| Let's Encrypt | nothing | 5 new certificates a week for the same names |
-| ZeroSSL | an e-mail address: the app makes a free ZeroSSL account with it | none for 90-day certificates |
-| Google Trust Services | a one-time key from a Google Cloud project (free), see below, and an e-mail address | |
+| Let's Encrypt | nothing | 5 new certificates a week for the same names (then one every 34 hours), 50 a week per domain |
+| ZeroSSL | an e-mail address: the app makes a free ZeroSSL account with it | none published for 90-day certificates (fair use) |
+| Google Trust Services | a one-time key from a Google Cloud project (free), see below, and an e-mail address | hourly limits per Google Cloud project |
 
 All three check the same TXT record and give 90-day certificates.
 
 **Google key**: at console.cloud.google.com make or pick a project and enable the *Public Certificate
 Authority API*. Open Cloud Shell (the `>_` button at the top) and run
-`gcloud publicca external-account-keys create`. It shows `keyId` and `b64MacKey`; paste them when the app
-asks, then give an e-mail address (Google needs one for the account). A key works once, for one account; the app keeps the account afterwards.
+`gcloud publicca external-account-keys create`. It shows `keyId` and `b64MacKey`: paste all of it into the app's first box when it asks (or the two values one
+at a time), then give an e-mail address (Google needs one for the account). A key works once, for one account; the app keeps the account afterwards.
 
 ## DNS providers
 

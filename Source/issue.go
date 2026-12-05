@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/acme"
@@ -137,7 +138,7 @@ func issue(domain string, dns dnsAPI) error {
 	if err := save(domain, key, chain); err != nil {
 		return fmt.Errorf("saving: %w", err)
 	}
-	say("Saved: %s.crt, %s.key, intermediate.crt, fullchain.crt. Valid until %s.", domain, domain, dateText(leaf.NotAfter))
+	say("Saved in \"%s\": %s.crt, %s.key, intermediate.crt, fullchain.crt. Valid until %s.", current().folder, domain, domain, dateText(leaf.NotAfter))
 	return nil
 }
 
@@ -173,6 +174,10 @@ func account(ctx context.Context, a authority) (*acme.Client, error) {
 	}
 	say("Making the %s ACME account…", a.name)
 	if _, err := client.Register(ctx, acct, acme.AcceptTOS); err != nil && !errors.Is(err, acme.ErrAccountAlreadyExists) {
+		if a.eab == eabPasted && strings.Contains(strings.ToLower(err.Error()), "external account binding") {
+			return nil, errors.New("Google didn't accept this key. A key works only once (a try that failed can use it up) and expires 7 days after it is made. " +
+				"Make a new one in Cloud Shell with: gcloud publicca external-account-keys create, then click Get SSL Certificate again.\n\nkeyId sent: " + eab.KID)
+		}
 		return nil, fmt.Errorf("%s account: %w", a.name, err)
 	}
 	der, _ := x509.MarshalECPrivateKey(k)
@@ -189,10 +194,13 @@ func account(ctx context.Context, a authority) (*acme.Client, error) {
 	return client, nil
 }
 
-// save writes the certificate's files into the folder, first moving the current ones into the
+// saveDir is where a new certificate from the authority goes: its folder next to the exe.
+func saveDir(a authority) string { return filepath.Join(certDir(), a.folder) }
+
+// save writes the certificate's files into the authority's folder, first moving the ones there into its
 // Previous certificate folder (replacing what was there).
 func save(domain string, key *rsa.PrivateKey, chain [][]byte) error {
-	dir := certDir()
+	dir := saveDir(current())
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -233,7 +241,7 @@ func save(domain string, key *rsa.PrivateKey, chain [][]byte) error {
 		}
 	}
 	if moved {
-		say("The previous files are in the \"%s\" folder.", previousDir)
+		say("The previous files are in the \"%s\" folder.", filepath.Join(current().folder, previousDir))
 	}
 	for _, f := range files {
 		if err := os.WriteFile(filepath.Join(dir, f.name), f.data, 0o600); err != nil {

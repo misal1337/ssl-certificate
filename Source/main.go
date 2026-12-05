@@ -180,11 +180,11 @@ func certDir() string {
 
 // defaultDomain is the domain of the newest certificate in the folder.
 func defaultDomain() string {
-	m, _ := filepath.Glob(filepath.Join(certDir(), "*.crt"))
-	sub, _ := filepath.Glob(filepath.Join(certDir(), "*", "*.crt")) // a folder in it, as findCert
-	for _, p := range sub {
-		if d := filepath.Base(filepath.Dir(p)); d != previousDir && d != testDir {
-			m = append(m, p)
+	var m []string
+	for _, dir := range certDirs() { // as findCert, but not the replaced certificates
+		if filepath.Base(dir) != previousDir {
+			p, _ := filepath.Glob(filepath.Join(dir, "*.crt"))
+			m = append(m, p...)
 		}
 	}
 	sort.Slice(m, func(i, j int) bool {
@@ -231,13 +231,16 @@ func fresh(c *x509.Certificate) bool {
 
 func daysLeft(c *x509.Certificate) int { return int(time.Until(c.NotAfter).Hours() / 24) }
 
-// weeklyNote is Let's Encrypt's limit, said before getting a certificate that isn't needed yet.
-func weeklyNote() string {
-	if current().weekly {
-		return "Let's Encrypt allows 5 new certificates a week for the same names. "
-	}
-	return ""
-}
+// useFirstDays: a certificate with more days left than this (a month and a half) should be used before
+// getting another one.
+const useFirstDays = 45
+
+// limitsNote is how many free certificates the authorities give, said before getting one that isn't
+// needed yet.
+const limitsNote = "The free authorities limit new certificates:\n" +
+	"• Let's Encrypt: 5 a week for the same names (then one more every 34 hours), and 50 a week per domain.\n" +
+	"• ZeroSSL: no published limit on 90-day certificates, but it asks for fair use.\n" +
+	"• Google Trust Services: hourly limits per Google Cloud project, and each new account needs a new key."
 
 // issuer is who issued a certificate, as "Let's Encrypt" or "ZeroSSL".
 func issuer(c *x509.Certificate) string {
@@ -300,20 +303,33 @@ func getCert(offerInstall bool) bool {
 	if d == "" {
 		return false
 	}
-	if c, err := loadCert(d); err == nil {
-		move := "A new one replaces it; the current files move to the \"" + previousDir + "\" folder."
+	if f, err := findCert(d); err == nil {
+		c := f.set.leaf
+		target := current().folder
+		move := fmt.Sprintf("A new one is saved in the \"%s\" folder; this one stays in %s.", target, whereIs(f))
+		if filepath.Dir(f.certFile) == saveDir(current()) {
+			move = fmt.Sprintf("A new one replaces it; the current files move to \"%s\".", filepath.Join(target, previousDir))
+		}
 		switch {
-		case fresh(c) && offerInstall:
+		case daysLeft(c) > useFirstDays:
+			buttons := []string{"Get a new one anyway", "Cancel"}
+			if offerInstall {
+				buttons = append([]string{"Use it for RDP"}, buttons...)
+			}
 			i, _ := winmenu.Ask(winmenu.Question{
-				Title: "A certificate is already here",
-				Text: fmt.Sprintf("The certificate for *.%s in this folder is valid until %s, %d more days. It can go on as many PCs as you like as it is.\n\n"+
-					"%s%s", d, dateText(c.NotAfter), daysLeft(c), weeklyNote(), move),
-				Buttons: []string{"Install it for Remote Desktop", "Replace it", "Cancel"},
+				Title: "Use the certificate you have first",
+				Text: fmt.Sprintf("There is already a certificate for *.%s from %s (in %s), valid until %s: %d more days. "+
+					"With more than a month and a half left, use it first. It can go on as many PCs and servers as you like.\n\n%s\n\n%s",
+					d, issuer(c), whereIs(f), dateText(c.NotAfter), daysLeft(c), limitsNote, move),
+				Buttons: buttons,
 			})
+			if offerInstall {
+				i--
+			}
 			switch i {
-			case 0:
+			case -1:
 				return installRD(false)
-			case 1:
+			case 0:
 			default:
 				return false
 			}
@@ -364,6 +380,9 @@ func getCert(offerInstall bool) bool {
 func installRD(offerGet bool) bool {
 	d := strings.TrimSpace(winmenu.Domain())
 	if offerGet {
+		if list := listCerts(); len(list) > 0 {
+			return pickAndInstall(list, d)
+		}
 		other := "Or pick certificate files from somewhere else: a .cer or .crt with its .key, or a .pfx. They are converted to what Windows uses for Remote Desktop."
 		var q winmenu.Question
 		c, err := loadCert(d)
@@ -438,4 +457,66 @@ func installRD(offerGet bool) bool {
 	}
 	winmenu.ClearLog()
 	return runElevatedInstall([]string{"-install-rd", d})
+}
+
+// pickAndInstall is Install for Remote Desktop when the folders have certificates: a drop-down of them
+// (the domain's own picked at first), or files from elsewhere.
+func pickAndInstall(list []*found, domain string) bool {
+	choices := make([]string, len(list))
+	pick := 0
+	best, _ := findCert(domain)
+	for i, f := range list {
+		c := f.set.leaf
+		state := fmt.Sprintf("until %s", dateText(c.NotAfter))
+		if time.Now().After(c.NotAfter) {
+			state = "expired " + dateText(c.NotAfter)
+		}
+		choices[i] = fmt.Sprintf("%s · %s · %s", mainName(c), whereIs(f), state)
+		if best != nil && f.set.leaf.Equal(best.set.leaf) {
+			pick = i
+		}
+	}
+	i, k := winmenu.AskChoice(winmenu.Question{Title: "Which certificate?",
+		Text: "The certificates next to this app and in the folders in it (two levels down), valid longest first. " +
+			"Pick the one Remote Desktop on this PC should present.\n\n" +
+			"Or choose certificate files from somewhere else: a .cer or .crt with its .key, or a .pfx.",
+		Label: "Certificate", Choices: choices, Choice: pick,
+		Buttons: []string{"Install", "Choose files…", "Cancel"}})
+	switch i {
+	case 0:
+		return installFound(list[k])
+	case 1:
+		return installFromFiles()
+	}
+	return false
+}
+
+// installFound installs a certificate from the folders for Remote Desktop, after a word about one that
+// has expired or ends soon.
+func installFound(f *found) bool {
+	c := f.set.leaf
+	switch {
+	case time.Now().After(c.NotAfter):
+		if i, _ := winmenu.Ask(winmenu.Question{Title: "The certificate has expired",
+			Text: fmt.Sprintf("The certificate for *.%s in %s expired on %s: Remote Desktop clients will warn about it. "+
+				"Get a new one with Get SSL Certificate instead?", mainName(c), whereIs(f), dateText(c.NotAfter)),
+			Buttons: []string{"Install it anyway", "Cancel"}}); i != 0 {
+			return false
+		}
+	case !fresh(c):
+		if i, _ := winmenu.Ask(winmenu.Question{Title: "The certificate ends soon",
+			Text: fmt.Sprintf("The certificate for *.%s in %s ends on %s, in %d days. Install it as it is?",
+				mainName(c), whereIs(f), dateText(c.NotAfter), daysLeft(c)),
+			Buttons: []string{"Install it", "Cancel"}}); i != 0 {
+			return false
+		}
+	}
+	path, err := bundle(f.set)
+	if err != nil {
+		say("Failed: %v", err)
+		return false
+	}
+	defer os.Remove(path)
+	winmenu.ClearLog()
+	return runElevatedInstall([]string{"-install-rd", "-", "-bundle", path})
 }
