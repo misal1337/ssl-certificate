@@ -22,8 +22,10 @@ var (
 )
 
 const (
-	vkDelete  = 0x2E
-	vkControl = 0x11
+	vkDelete      = 0x2E
+	vkControl     = 0x11
+	wmRButtonDown = 0x0204
+	wmContextMenu = 0x007B
 )
 
 func keyDown(vk uintptr) bool {

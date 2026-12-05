@@ -63,14 +63,14 @@ The `.key` file is the certificate's private key, unencrypted: keep the folder p
 |---|---|---|
 | Let's Encrypt | nothing | 5 new certificates a week for the same names |
 | ZeroSSL | an e-mail address: the app makes a free ZeroSSL account with it | none for 90-day certificates |
-| Google Trust Services | a one-time key from a Google Cloud project (free), see below | |
+| Google Trust Services | a one-time key from a Google Cloud project (free), see below, and an e-mail address | |
 
 All three check the same TXT record and give 90-day certificates.
 
 **Google key**: at console.cloud.google.com make or pick a project and enable the *Public Certificate
 Authority API*. Open Cloud Shell (the `>_` button at the top) and run
 `gcloud publicca external-account-keys create`. It shows `keyId` and `b64MacKey`; paste them when the app
-asks. A key works once, for one account; the app keeps the account afterwards.
+asks, then give an e-mail address (Google needs one for the account). A key works once, for one account; the app keeps the account afterwards.
 
 ## DNS providers
 

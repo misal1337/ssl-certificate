@@ -55,6 +55,7 @@ type Item struct {
 	logo                   *logo  // for an adapter row: its provider's logo, drawn in place of the icon
 	logoMissing            bool   // its provider has no logo: a globe instead
 	faded                  bool   // drawn see-through (a turned-off adapter) but still usable
+	action                 func() // a context menu's row: run on the menu thread when clicked
 
 	// An adapter row can open, by the small button after its name, onto lines of detail below it.
 	head     string   // the start of the title the button follows: the provider's name
@@ -225,6 +226,10 @@ func (it *Item) Checked() bool {
 }
 
 func (it *Item) click() {
+	if it.action != nil {
+		it.action()
+		return
+	}
 	select {
 	case it.ClickedCh <- struct{}{}:
 	default:

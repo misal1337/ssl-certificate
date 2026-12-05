@@ -668,6 +668,30 @@ func PopupUnder(left, top, right, bottom int) {
 	pPostMessage.Call(ctlHwnd.Load(), wmAppShow, 0, 0)
 }
 
+// ctxItems are the rows of the context menu about to open, in place of the app's menu. Menu thread only.
+var ctxItems []*Item
+
+// contextMenu opens a menu of items at (x, y) in screen pixels, as a right-click menu: below and to the
+// right of the point, or above it near the bottom of the screen. Call it on the menu thread.
+func contextMenu(items []*Item, x, y int) {
+	if len(levels) > 0 {
+		dismiss()
+	}
+	ctxItems = items
+	dropAnchor.Store(&rect{x, y, x, y})
+	openRoot()
+}
+
+// menuRow is a row for contextMenu: disabled rows are greyed; a nil action is a separator.
+func menuRow(title string, enabled bool, action func()) *Item {
+	if action == nil {
+		return &Item{sep: true}
+	}
+	it := newItem(title, false)
+	it.disabled, it.action = !enabled, action
+	return it
+}
+
 func loop(ready chan struct{}) {
 	runtime.LockOSThread() // windows belong to the thread that made them
 	// Set per thread so it works whatever the exe's manifest says, and the rest of the process is left
@@ -827,6 +851,9 @@ func openRoot() {
 	mu.Lock()
 	items := root
 	mu.Unlock()
+	if ctxItems != nil { // a context menu's own rows, this time only
+		items, ctxItems = ctxItems, nil
+	}
 	l := &level{items: items, hot: -1}
 	l.rows = l.snap()
 	gap := px(dipEdgeGap, menuDPI)

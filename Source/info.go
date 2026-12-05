@@ -53,7 +53,8 @@ const googleSteps = "You need a one-time key from a Google Cloud project:\n" +
 	"2. Find \"Public Certificate Authority API\" and click Enable.\n" +
 	"3. Open Cloud Shell (the >_ button at the top right) and run:\n" +
 	"      gcloud publicca external-account-keys create\n" +
-	"4. It shows keyId and b64MacKey. Click Get SSL Certificate here and paste them when asked."
+	"4. It shows keyId and b64MacKey. Click Get SSL Certificate here and paste them when asked, then give an e-mail " +
+	"address for the account."
 
 func showInfo(i info) {
 	if b, _ := winmenu.Ask(winmenu.Question{Title: i.title, Text: i.text, Buttons: []string{i.site, "OK"}}); b == 0 {

@@ -141,7 +141,7 @@ func zerosslBinding() (*acme.ExternalAccountBinding, string, error) {
 		if i != 0 {
 			return nil, "", errCancelled
 		}
-		if !strings.Contains(email, "@") || !strings.Contains(email, ".") {
+		if !isEmail(email) {
 			problem = "That isn't an e-mail address."
 			continue
 		}
@@ -202,8 +202,31 @@ func googleBinding() (*acme.ExternalAccountBinding, string, error) {
 			problem = "keyId or b64MacKey is missing or wrong; paste both again."
 			continue
 		}
-		return &acme.ExternalAccountBinding{KID: strings.TrimSpace(kid), Key: key}, "", nil
+		// Google's accounts need a contact ("Accounts must have at least one contact"): an e-mail
+		// address, which Google may send notices to. Any address already given to ZeroSSL is offered.
+		setMu.Lock()
+		email := prefs.Emails["zerossl"]
+		setMu.Unlock()
+		note := "Google Trust Services needs an e-mail address for the account; Google may send notices to it. It is asked only once."
+		for {
+			i, email = winmenu.Ask(winmenu.Question{Title: "Google key: e-mail", Text: note,
+				Input: "E-mail address", Hint: "you@example.com", Value: email, Buttons: []string{"Continue", "Cancel"}})
+			if i != 0 {
+				return nil, "", errCancelled
+			}
+			if isEmail(email) {
+				break
+			}
+			note = "That isn't an e-mail address.\n\nGoogle Trust Services needs an e-mail address for the account."
+		}
+		return &acme.ExternalAccountBinding{KID: strings.TrimSpace(kid), Key: key}, email, nil
 	}
+}
+
+// isEmail is a light check that s looks like an e-mail address; the authority checks it properly.
+func isEmail(s string) bool {
+	at := strings.LastIndex(s, "@")
+	return at > 0 && strings.Contains(s[at:], ".") && !strings.ContainsAny(s, " \t,;")
 }
 
 // decodeHMAC reads an EAB HMAC key: base64url, with or without padding.

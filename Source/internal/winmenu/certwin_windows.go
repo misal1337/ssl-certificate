@@ -691,6 +691,50 @@ func (g *certWin) pointerDown(id string, x, y int) {
 	g.invalidate()
 }
 
+// rightDown is a right click on a box or the question's text: it takes the focus and, outside the
+// selection, moves the caret there (as Windows does), ready for the menu.
+func (g *certWin) rightDown(id string, x, y int) {
+	g.click(id)
+	if g.focus != id {
+		return
+	}
+	e := g.box(id)
+	i := g.indexAt(id, x, y)
+	if a, b := e.sel(); i < a || i > b || a == b {
+		e.moveTo(i, false)
+	}
+	g.invalidate()
+}
+
+// contextMenu is the right-click menu of the focused box (or text): Cut, Copy, Paste, Select all.
+// (x, y) is where it opens, in screen pixels.
+func (g *certWin) contextMenu(x, y int) {
+	id := g.focus
+	e := g.box(id)
+	if e == nil {
+		return
+	}
+	secret := id == "input" && g.q != nil && g.q.Secret
+	run := func(c uint16) func() {
+		return func() {
+			if cw == g && g.focus == id {
+				g.typed(c)
+				g.invalidate()
+			}
+		}
+	}
+	var rows []*Item
+	if g.editable(id) {
+		rows = append(rows, menuRow("Cut", e.hasSel() && !secret, run(0x18)))
+	}
+	rows = append(rows, menuRow("Copy", e.hasSel() && !secret, run(0x03)))
+	if g.editable(id) {
+		rows = append(rows, menuRow("Paste", clipboardText() != "", run(0x16)))
+	}
+	rows = append(rows, menuRow("", false, nil), menuRow("Select all", len(e.buf) > 0, run(0x01)))
+	contextMenu(rows, x, y)
+}
+
 // edited tells the app the domain box changed.
 func (g *certWin) edited(id string) {
 	g.caretOn = true
@@ -1296,6 +1340,28 @@ func certProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			}
 		}
 		return 0
+	case wmRButtonDown:
+		if g != nil {
+			x, y := int(int16(lParam)), int(int16(lParam>>16))
+			if id := g.at(x, y); g.box(id) != nil {
+				g.rightDown(id, x, y)
+			}
+		}
+		return 0
+	case wmContextMenu: // after a right click (DefWindowProc sends it), or Shift+F10 / the menu key
+		if g != nil && g.box(g.focus) != nil {
+			x, y := int(int16(lParam)), int(int16(lParam>>16))
+			if lParam == ^uintptr(0) || int32(lParam) == -1 { // from the keyboard: at the caret's box
+				var wr rect32
+				pGetWindowRect.Call(g.hwnd, uintptr(unsafe.Pointer(&wr)))
+				r := g.ctl[g.focus]
+				x, y = int(wr.left)+r.left+g.p(dlgTextPad), int(wr.top)+r.bottom
+			} else if id := g.at(g.clientPoint(x, y)); id != g.focus {
+				break // not over the focused box: nothing to offer
+			}
+			g.contextMenu(x, y)
+			return 0
+		}
 	case wmKeyDown:
 		if g != nil {
 			if (g.q != nil || !g.busy) && g.key(wParam) {
