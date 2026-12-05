@@ -1322,6 +1322,43 @@ func clipboardText() string {
 	return windows.UTF16PtrToString((*uint16)(unsafe.Add(unsafe.Pointer(nil), p)))
 }
 
+var (
+	pEmptyClipboard  = user32.NewProc("EmptyClipboard")
+	pSetClipboardDat = user32.NewProc("SetClipboardData")
+	pGlobalAlloc     = kernel.NewProc("GlobalAlloc")
+	pGlobalFree      = kernel.NewProc("GlobalFree")
+)
+
+// SetClipboard puts text on the clipboard; false when Windows wouldn't open it.
+func SetClipboard(s string) bool {
+	const cfUnicodeText, gmemMoveable = 13, 0x0002
+	u, err := windows.UTF16FromString(s)
+	if err != nil {
+		return false
+	}
+	if r, _, _ := pOpenClipboard.Call(0); r == 0 {
+		return false
+	}
+	defer pCloseClipboard.Call()
+	pEmptyClipboard.Call()
+	h, _, _ := pGlobalAlloc.Call(gmemMoveable, uintptr(len(u)*2))
+	if h == 0 {
+		return false
+	}
+	p, _, _ := pGlobalLock.Call(h)
+	if p == 0 {
+		pGlobalFree.Call(h)
+		return false
+	}
+	copy(unsafe.Slice((*uint16)(unsafe.Add(unsafe.Pointer(nil), p)), len(u)), u)
+	pGlobalUnlock.Call(h)
+	if r, _, _ := pSetClipboardDat.Call(cfUnicodeText, h); r == 0 {
+		pGlobalFree.Call(h)
+		return false
+	}
+	return true
+}
+
 // clickedOutside covers what WM_ACTIVATE can't: Windows may refuse the menu the foreground, and then
 // it is never told when the user clicks elsewhere.
 func clickedOutside() bool {

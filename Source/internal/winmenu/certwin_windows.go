@@ -23,9 +23,9 @@ type CertApp struct {
 	Title, Subtitle string
 	Domain          string
 	Get, Install    func()       // the two big buttons; each runs on its own goroutine
-	Token           func()       // the footer's Cloudflare token button, on its own goroutine
+	Token           func()       // the footer's DNS provider button, on its own goroutine
 	Account         func()       // the footer's account button (see SetAccountButton), on its own goroutine
-	DomainInfo      func()       // the (i) beside the domain: what Cloudflare needs
+	DomainInfo      func()       // the (i) beside the domain: what its DNS provider needs
 	AuthorityInfo   func()       // the (i) beside the authority: what it needs
 	Authority       string       // shown in the Authority drop-down; clicking it opens the menu's items
 	Folder          string       // the certificates' folder's name, in the card's heading
@@ -406,11 +406,26 @@ func (g *certWin) layout() {
 	g.qInputY = g.footerTop - p(dlgSectionGap) - p(dlgCtl)
 	if g.q != nil {
 		tw := textWidthAt(g.dpi)
+		n := len(g.q.Buttons)
+		widths := make([]int, n)
+		fit := func(minW, pad int) int { // the buttons' total width with these sizes
+			total := p(dlgButtonGap) * (n - 1)
+			for i, b := range g.q.Buttons {
+				widths[i] = max(minW, tw(b)+pad)
+				total += widths[i]
+			}
+			return total
+		}
+		// WinUI's sizes when they fit; else snug to their text; else shared out evenly.
+		if fit(p(96), p(32)) > right-left && fit(0, p(24)) > right-left {
+			for i := range widths {
+				widths[i] = (right - left - p(dlgButtonGap)*(n-1)) / n
+			}
+		}
 		x := right
-		for i := len(g.q.Buttons) - 1; i >= 0; i-- {
-			w := max(p(96), tw(g.q.Buttons[i])+p(32))
-			g.ctl[qid(i)] = rect{x - w, by, x, by + p(dlgCtl)}
-			x -= w + p(dlgButtonGap)
+		for i := n - 1; i >= 0; i-- {
+			g.ctl[qid(i)] = rect{x - widths[i], by, x, by + p(dlgCtl)}
+			x -= widths[i] + p(dlgButtonGap)
 		}
 		if g.q.Input != "" {
 			g.ctl["input"] = rect{left, g.qInputY, right, g.qInputY + p(dlgCtl)}
@@ -467,7 +482,7 @@ func (g *certWin) animTick() {
 		moving = moving || v != target
 		return v
 	}
-	for _, id := range []string{"domain", "dinfo", "ca", "cainfo", "folder", "update", "get", "install", "token", "account", "close", "input", "q0", "q1", "q2"} {
+	for _, id := range []string{"domain", "dinfo", "ca", "cainfo", "folder", "update", "get", "install", "token", "account", "close", "input", "q0", "q1", "q2", "q3"} {
 		live := g.live(id)
 		g.hover[id] = step(g.hover[id], b2f(live && g.hot == id))
 		g.press[id] = step(g.press[id], b2f(live && g.hot == id && g.pressed == id))
@@ -560,7 +575,7 @@ func (g *certWin) click(id string) {
 	case "close":
 		closeCert()
 		return
-	default: // q0, q1, q2
+	default: // q0 … q3
 		g.answer(int(id[1] - '0'))
 	}
 	if cw == g {
@@ -806,7 +821,7 @@ func (g *certWin) render() {
 		if g.focus == "domain" {
 			caretAt = rect{tb.left + tw(text), d.top, 0, d.bottom}
 		}
-		cover := "Enter a domain whose DNS is on Cloudflare."
+		cover := "Enter a domain whose DNS you manage."
 		if dom := BaseDomain(string(g.domainBuf)); dom != "" {
 			cover = "Wildcard: covers *." + dom + " and " + dom
 		}
@@ -854,7 +869,7 @@ func (g *certWin) render() {
 			}
 			pass.draw(l, fs.text, rect{left, ly, right, ly + g.p(cwLineH)}, lc)
 		}
-		pass.draw("Cloudflare token", fs.center, g.ctl["token"], mix(dim(!g.busy), pal.muted, g.press["token"]))
+		pass.draw("DNS provider", fs.center, g.ctl["token"], mix(dim(!g.busy), pal.muted, g.press["token"]))
 		if g.accountBtn != "" {
 			pass.draw(g.accountBtn, fs.center, g.ctl["account"], mix(dim(!g.busy), pal.muted, g.press["account"]))
 		}

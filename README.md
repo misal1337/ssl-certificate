@@ -1,6 +1,7 @@
-# SSL Certificate v1.5
+# SSL Certificate v1.6
 
-Free SSL certificates for any domain whose DNS is on Cloudflare, from **Let's Encrypt**, **ZeroSSL** or
+Free SSL certificates for any domain whose DNS you manage (added automatically on Cloudflare, DigitalOcean,
+Hetzner, GoDaddy, Porkbun and Amazon Route 53, by hand anywhere else), from **Let's Encrypt**, **ZeroSSL** or
 **Google Trust Services**, saved as `.crt`/`.key` files for a NAS or any server, and installed on Windows PCs
 for **Remote Desktop** with one click. Each certificate is a **wildcard**: it covers `*.example.com` (every
 name in the domain, such as `home.example.com`) and `example.com` itself.
@@ -36,9 +37,10 @@ are saved next to it.
   key belongs to the certificate, then, with one UAC prompt, imports it for the computer with its
   intermediate certificates, lets Remote Desktop's service read its key, makes Remote Desktop present it,
   and removes the copy from the previous renewal.
-- The **(i)** buttons say what Cloudflare and the picked authority need, with a button that opens the right
-  website.
-- **Cloudflare token** saves, replaces or forgets the API token. **ZeroSSL account** / **Google key** (shown
+- The **(i)** buttons say what the domain's DNS provider and the picked authority need, with a button that
+  opens the right website.
+- **DNS provider** shows which provider the domain's DNS is on, and saves, replaces or forgets its API key.
+  **ZeroSSL account** / **Google key** (shown
   for those authorities) shows or forgets that authority's account on this PC.
 - **Updates:** the download button at the top right. A few seconds after it starts, the app asks GitHub once
   whether there's a newer release. If there is, the button gets a dot; click it and the app downloads the new
@@ -69,14 +71,27 @@ Authority API*. Open Cloud Shell (the `>_` button at the top) and run
 `gcloud publicca external-account-keys create`. It shows `keyId` and `b64MacKey`; paste them when the app
 asks. A key works once, for one account; the app keeps the account afterwards.
 
-## Cloudflare token
+## DNS providers
 
-Wildcards need a TXT record (`_acme-challenge.example.com`). The app adds it through Cloudflare's API and
-removes it again. Make a token in Cloudflare: My Profile → API Tokens → Create Token → *Edit zone DNS*
-template → Zone Resources: Include → Specific zone (or All zones). The app asks for it the first time and
-keeps it encrypted for your Windows account (DPAPI), with the authorities' account keys and the settings, in
-`%APPDATA%\SSL Certificate`. Those stay on the PC that gets certificates; the folder that goes to other PCs
-only has certificates.
+Wildcards need a TXT record (`_acme-challenge.example.com`). The app looks up the domain's nameservers to see
+where its DNS is. On these providers it adds the record through the provider's API and removes it again:
+
+| Provider | Key | Where |
+|---|---|---|
+| Cloudflare | API token | My Profile → API Tokens → Create Token → *Edit zone DNS* template → Zone Resources: Include → Specific zone (or All zones) |
+| DigitalOcean | API token | API → Tokens → Generate New Token (Full Access, or domain read/create/delete) |
+| Hetzner | API token | Hetzner Console → the zone's project → Security → API tokens, Read & Write (zones on the old dns.hetzner.com must be moved to the Console first) |
+| GoDaddy | API key + secret | developer.godaddy.com → API Keys, Production. GoDaddy only allows its DNS API for accounts with 10+ domains |
+| Porkbun | API key + secret key | Account → API Access, and switch on API Access for the domain |
+| Amazon Route 53 | access key ID + secret | an IAM user allowed `route53:ListHostedZonesByName`, `ListResourceRecordSets` and `ChangeResourceRecordSets` |
+
+The app asks for the key the first time and keeps it encrypted for your Windows account (DPAPI), with the
+authorities' account keys and the settings, in `%APPDATA%\SSL Certificate`. Those stay on the PC that gets
+certificates; the folder that goes to other PCs only has certificates.
+
+**Anywhere else** (or if you'd rather not give a key, *Add it by hand*): the app shows the TXT record's name
+and value(s) with Copy buttons, you add it in your DNS provider's site, click **Done**, and the app waits (up
+to 10 minutes) until the domain's nameservers show it. Afterwards you can delete the record again.
 
 ## Test mode
 

@@ -5,28 +5,21 @@ import (
 	"fmt"
 	"net"
 	"slices"
-	"strings"
 	"time"
 )
 
-// waitTXT waits until the domain's own DNS servers (Cloudflare's) answer every value,
-// which is where Let's Encrypt looks. Asking them directly skips the PC's cache.
+// waitTXT waits until the domain's own DNS servers answer every value, which is where the authority
+// looks. Asking them directly skips the PC's cache.
 func waitTXT(ctx context.Context, domain, record string, want []string) error {
-	var nss []*net.NS
-	var err error
-	for d := domain; strings.Contains(d, "."); d = d[strings.Index(d, ".")+1:] { // a subdomain's are its zone's
-		if nss, err = net.DefaultResolver.LookupNS(ctx, d); err == nil && len(nss) > 0 {
-			break
-		}
+	nss, err := nameservers(ctx, domain)
+	if err != nil {
+		return err
 	}
-	if len(nss) == 0 {
-		return fmt.Errorf("couldn't find %s's DNS servers: %v", domain, err)
-	}
-	deadline := time.Now().Add(5 * time.Minute)
+	const wait = 10 * time.Minute // some providers take minutes to publish
+	deadline := time.Now().Add(wait)
 	for tick := 0; ; tick++ {
 		ok := true
-		for _, ns := range nss {
-			host := strings.TrimSuffix(ns.Host, ".")
+		for _, host := range nss {
 			r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(ctx, network, net.JoinHostPort(host, "53"))
@@ -46,7 +39,7 @@ func waitTXT(ctx context.Context, domain, record string, want []string) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%s didn't show the record within 5 minutes: check the TXT record's name and content", domain)
+			return fmt.Errorf("%s didn't show the record within %d minutes: check the TXT record's name and content", domain, int(wait.Minutes()))
 		}
 		if tick%6 == 5 {
 			say("Still waiting for the DNS servers… (%d s)", (tick+1)*5)

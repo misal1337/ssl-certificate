@@ -10,23 +10,10 @@ import (
 	"ssl-certificate/internal/winmenu"
 )
 
-// The (i) buttons: what Cloudflare and each authority need, what it costs, and a button to their site.
+// The (i) buttons: what each authority needs (the domain's is in providers.go), what it costs, and a button to their site.
 
 type info struct {
 	title, text, site, url string
-}
-
-var cloudflareInfo = info{
-	title: "What Cloudflare is for",
-	text: "Wildcard certificates are only issued after the authority finds a TXT record (_acme-challenge.your-domain) " +
-		"in the domain's DNS. The app adds it through Cloudflare and removes it again, so the domain's DNS has to be on Cloudflare.\n\n" +
-		"You need:\n" +
-		"• The domain on Cloudflare (the free plan is enough): at your registrar its nameservers point to Cloudflare.\n" +
-		"• An API token that may edit its DNS. In Cloudflare: My Profile → API Tokens → Create Token → \"Edit zone DNS\" → " +
-		"Use template. Under Zone Resources pick Include → Specific zone → your domain (or All zones), then Continue to summary → " +
-		"Create Token. Copy the token (Cloudflare shows it only once) and paste it with the Cloudflare token button.\n\n" +
-		"Cost: free. The token stays encrypted for your Windows account on this PC.",
-	site: "Open Cloudflare", url: "https://dash.cloudflare.com/profile/api-tokens",
 }
 
 var authorityInfo = map[string]info{

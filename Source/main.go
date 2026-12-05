@@ -1,5 +1,5 @@
-// SSL Certificate gets free certificates (Let's Encrypt, ZeroSSL or Google Trust Services) for *.domain and domain, for any domain whose DNS
-// is on Cloudflare, and keeps them next to the exe: .crt and .key files for a QNAP or any server, and
+// SSL Certificate gets free certificates (Let's Encrypt, ZeroSSL or Google Trust Services) for *.domain and domain, proving the
+// domain with a TXT record that it adds through the DNS provider's API (providers.go) or the user adds by hand, and keeps them next to the exe: .crt and .key files for a QNAP or any server, and
 // installed on Windows PCs for Remote Desktop. Copy the folder to another PC to install the same
 // certificate there without asking the authority again.
 package main
@@ -49,7 +49,7 @@ func main() {
 	}
 
 	done := make(chan struct{})
-	sub := "Free wildcard certificates for domains on Cloudflare DNS"
+	sub := "Free wildcard certificates, for any domain whose DNS you manage"
 	if staging {
 		sub = "TEST MODE: Let's Encrypt staging, not trusted by browsers"
 	}
@@ -64,9 +64,9 @@ func main() {
 		Authority:     current().name,
 		Get:           func() { job(func() { getCert(true) }) },
 		Install:       func() { job(func() { installRD(true) }) },
-		Token:         func() { job(tokenSettings) },
+		Token:         func() { job(dnsSettings) },
 		Account:       func() { job(accountSettings) },
-		DomainInfo:    func() { job(func() { showInfo(cloudflareInfo) }) },
+		DomainInfo:    func() { job(domainInfo) },
 		Folder:        testFolderName(),
 		OpenFolder:    openFolder,
 		Update:        func() { job(doUpdate) },
@@ -287,7 +287,7 @@ func fileExists(p string) bool {
 func domainOrAsk() string {
 	d := strings.TrimSpace(winmenu.Domain())
 	if !domainOK(d) {
-		winmenu.Ask(winmenu.Question{Title: "Which domain?", Text: "Type the domain in the Domain box first, as example.com. Its DNS has to be on Cloudflare.", Buttons: []string{"OK"}})
+		winmenu.Ask(winmenu.Question{Title: "Which domain?", Text: "Type the domain in the Domain box first, as example.com.", Buttons: []string{"OK"}})
 		return ""
 	}
 	return d
@@ -342,11 +342,15 @@ func getCert(offerInstall bool) bool {
 		}
 	}
 	winmenu.ClearLog()
-	cf := cloudflareFor(d)
-	if cf == nil {
+	dns := dnsFor(d)
+	if dns == nil {
 		return false
 	}
-	if err := issue(d, cf); err != nil {
+	if err := issue(d, dns); err != nil {
+		if errors.Is(err, errCancelled) {
+			say("Cancelled.")
+			return false
+		}
 		say("Failed: %v", err)
 		winmenu.Ask(winmenu.Question{Title: "No certificate", Text: err.Error(), Buttons: []string{"OK"}})
 		return false
@@ -434,88 +438,4 @@ func installRD(offerGet bool) bool {
 	}
 	winmenu.ClearLog()
 	return runElevatedInstall([]string{"-install-rd", d})
-}
-
-// tokenSettings is the footer button: replace or forget the saved Cloudflare token.
-func tokenSettings() {
-	have := false
-	if t, err := loadToken(); err == nil && t != "" {
-		have = true
-	}
-	text := "No token is saved."
-	buttons := []string{"Save", "Cancel"}
-	if have {
-		text = "A token is saved, encrypted for your Windows account on this PC. Paste a new one to replace it."
-		buttons = []string{"Save", "Forget saved token", "Cancel"}
-	}
-	i, tok := winmenu.Ask(winmenu.Question{
-		Title: "Cloudflare API token", Text: text + "\n\n" + tokenHelp,
-		Input: "API token", Hint: "Paste the token", Secret: true, Buttons: buttons,
-	})
-	switch {
-	case i == 0 && tok != "":
-		if d := strings.TrimSpace(winmenu.Domain()); domainOK(d) {
-			if _, err := newCloudflare(tok, d); err != nil {
-				winmenu.Ask(winmenu.Question{Title: "The token didn't work", Text: err.Error(), Buttons: []string{"OK"}})
-				return
-			}
-		}
-		if err := saveToken(tok); err != nil {
-			say("Couldn't save the token: %v", err)
-			return
-		}
-		say("Cloudflare token saved.")
-	case have && i == 1:
-		os.Remove(tokenPath())
-		say("The saved Cloudflare token is deleted.")
-	}
-}
-
-const tokenHelp = "Make one in Cloudflare: My Profile → API Tokens → Create Token → \"Edit zone DNS\" template, " +
-	"Zone Resources: Include → Specific zone (or All zones). It lets the app add and remove the TXT record " +
-	"that the certificate authority checks."
-
-// cloudflareFor connects with the saved token, or asks for one.
-func cloudflareFor(domain string) *cloudflare {
-	tok, _ := loadToken()
-	if tok != "" {
-		cf, err := newCloudflare(tok, domain)
-		if err == nil {
-			return cf
-		}
-		say("The saved Cloudflare token: %v", err)
-		return askToken(domain, "The saved token didn't work: "+err.Error())
-	}
-	return askToken(domain, "")
-}
-
-func askToken(domain, problem string) *cloudflare {
-	for {
-		text := current().name + " checks a TXT record in " + domain + "'s DNS. With a Cloudflare API token the app adds it and removes it again by itself.\n\n" + tokenHelp
-		if problem != "" {
-			text = problem + "\n\n" + text
-		}
-		i, tok := winmenu.Ask(winmenu.Question{
-			Title: "Cloudflare API token", Text: text,
-			Input: "API token", Hint: "Paste the token", Secret: true, Buttons: []string{"Continue", "Cancel"},
-		})
-		if i != 0 {
-			return nil
-		}
-		if tok == "" {
-			problem = "Paste the token first."
-			continue
-		}
-		cf, err := newCloudflare(tok, domain)
-		if err != nil {
-			problem = err.Error()
-			continue
-		}
-		if err := saveToken(tok); err != nil {
-			say("Couldn't save the token for next time: %v", err)
-		} else {
-			say("Cloudflare token works; saved for next time.")
-		}
-		return cf
-	}
 }

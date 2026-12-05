@@ -4,7 +4,7 @@
 param([switch]$Sign)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
-$version = '1.5'      # the release's version; bump it for every release
+$version = '1.6'      # the release's version; bump it for every release
 $tools = Join-Path $env:USERPROFILE 'wcu-tools'   # portable Go
 if (Test-Path "$tools\go\bin") { $env:PATH = "$tools\go\bin;$env:PATH" }
 $thumb = '37D93907D31141625DE81027CDAAC9AECBCBDF33'
@@ -26,7 +26,9 @@ if ($running) { # the user may have it open: move the running exe aside rather t
     Move-Item $out "$out.old-$(Get-Date -Format yyyyMMddHHmmss)"
 }
 try {
-    Invoke-Native 'build' { go build -trimpath -ldflags "-s -w -H=windowsgui -X main.version=$version" -o $out . }
+    # No -s -w: a stripped Go exe looks packed to some antivirus heuristics (Huorong flagged v1.5 as
+    # HEUR:VirTool/Obfuscator.a); with its symbol table it reads as the ordinary Go program it is.
+    Invoke-Native 'build' { go build -trimpath -ldflags "-H=windowsgui -X main.version=$version" -o $out . }
 } finally {
     Remove-Item rsrc_windows_amd64.syso -ErrorAction SilentlyContinue
 }

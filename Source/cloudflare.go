@@ -44,10 +44,12 @@ func newCloudflare(token, domain string) (*cloudflare, error) {
 	return nil, fmt.Errorf("the token can't see a Cloudflare zone for %s. Is the domain's DNS on Cloudflare, and does the token have Zone → DNS → Edit for it?", domain)
 }
 
+func (cf *cloudflare) name() string { return "Cloudflare" }
+
 // add puts one TXT record in.
 func (cf *cloudflare) add(ctx context.Context, name, value string) error {
 	body := map[string]any{"type": "TXT", "name": name, "content": value, "ttl": 120,
-		"comment": "Let's Encrypt check by " + appName + ", removed when done"}
+		"comment": "Certificate check by " + appName + ", removed when done"}
 	return cf.call(ctx, "POST", "zones/"+cf.zone+"/dns_records", body, nil)
 }
 

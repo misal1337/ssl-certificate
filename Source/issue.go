@@ -19,12 +19,12 @@ import (
 	"golang.org/x/crypto/acme"
 )
 
-// issue gets a certificate for *.domain and domain, proving the domain with a TXT record that cf adds
+// issue gets a certificate for *.domain and domain, proving the domain with a TXT record that dns adds
 // and removes, and saves it in the folder.
-func issue(domain string, cf *cloudflare) error {
+func issue(domain string, dns dnsAPI) error {
 	names := []string{"*." + domain, domain}
 	ca := current()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute) // by hand, the user takes a while
 	defer cancel()
 
 	say("Signing in to %s…", ca.name)
@@ -68,25 +68,32 @@ func issue(domain string, cf *cloudflare) error {
 
 	record := "_acme-challenge." + domain
 	if len(todo) > 0 {
-		say("Adding the TXT record %s in Cloudflare…", record)
-		if err := cf.clear(ctx, record); err != nil {
+		say("Adding the TXT record %s in %s…", record, dns.name())
+		if err := dns.clear(ctx, record); err != nil {
 			return err
 		}
 		defer func() {
 			c, stop := context.WithTimeout(context.Background(), 30*time.Second)
 			defer stop()
-			if err := cf.clear(c, record); err != nil {
-				say("Couldn't remove the TXT record (%v): delete %s in Cloudflare.", err, record)
+			if _, hand := dns.(handAPI); hand {
+				say("You can delete the TXT record %s again now.", record)
+			} else if err := dns.clear(c, record); err != nil {
+				say("Couldn't remove the TXT record (%v): delete %s in %s.", err, record, dns.name())
 			} else {
 				say("TXT record removed again.")
 			}
 		}()
 		var values []string
 		for _, p := range todo {
-			if err := cf.add(ctx, record, p.value); err != nil {
+			if err := dns.add(ctx, record, p.value); err != nil {
 				return err
 			}
 			values = append(values, p.value)
+		}
+		if h, ok := dns.(handAPI); ok {
+			if err := h.ready(record, values); err != nil {
+				return err
+			}
 		}
 		say("Waiting for it to show on %s's DNS servers…", domain)
 		if err := waitTXT(ctx, domain, record, values); err != nil {
