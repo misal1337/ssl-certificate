@@ -6,7 +6,8 @@ Hetzner, GoDaddy, Porkbun and Amazon Route 53, by hand anywhere else), from **Le
 for **Remote Desktop** with one click. Each certificate is a **wildcard**: it covers `*.example.com` (every
 name in the domain, such as `home.example.com`) and `example.com` itself.
 
-<img src="docs/screenshot.png" width="480" alt="SSL Certificate: Domain and Authority boxes, the certificate next to the app, Get SSL Certificate and Install for Remote Desktop">
+<img src="docs/screenshot.png" width="400" alt="SSL Certificate: Domain and Authority boxes, the certificate next to the app, Get SSL Certificate and Install for Remote Desktop">
+<img src="docs/screenshot-info.png" width="400" alt="The Google Trust Services (i) page, with the gcloud command selected to copy">
 
 ## Download
 
